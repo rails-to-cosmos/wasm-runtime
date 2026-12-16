@@ -1,6 +1,6 @@
 ;;; wasm-runtime.el --- Run WebAssembly in Wasmtime -*- lexical-binding: t -*-
 
-;; Version: 0.2.0.0.20261216.0
+;; Version: 0.3.0.0.20261216.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 
@@ -21,11 +21,16 @@
   "Time limit in seconds for each load or call."
   :type 'number)
 
+(defcustom wasm-runtime-memory-pages 256
+  "Maximum pages in a new store's memory, from 0 to 1024.
+A linked instance inherits its provider's store limit."
+  :type 'integer)
+
 (define-error 'wasm-runtime-error "WebAssembly runtime error")
 (define-error 'wasm-runtime-timeout "WebAssembly runtime timed out"
   'wasm-runtime-error)
 
-(declare-function wasm--native-load "wasm-runtime-native" (file timeout))
+(declare-function wasm--native-load "wasm-runtime-native" (file timeout pages imports))
 (declare-function wasm--native-call "wasm-runtime-native" (core export timeout bytes &rest args))
 (declare-function wasm--native-unload "wasm-runtime-native" (core))
 
@@ -50,19 +55,33 @@
     (signal 'wasm-runtime-error '("Expected a positive, finite timeout")))
   (float wasm-runtime-timeout))
 
-(defun wasm-load (file)
-  "Load local WebAssembly FILE and return a stateful instance."
-  (let ((path (expand-file-name file)))
+(defun wasm-load (file &optional imports)
+  "Load local WebAssembly FILE and return a stateful instance.
+IMPORTS is an alist mapping module name strings to live core handles.
+The module can import one named memory export from a supplied core."
+  (unless (and (integerp wasm-runtime-memory-pages)
+               (<= 0 wasm-runtime-memory-pages 1024))
+    (signal 'wasm-runtime-error '("Expected a memory limit from 0 to 1024 pages")))
+  (unless (and (proper-list-p imports)
+               (cl-every (lambda (entry) (and (consp entry) (stringp (car entry))))
+                         imports))
+    (signal 'wasm-runtime-error '("Expected an alist of module names and cores")))
+  (let ((path (expand-file-name file))
+        (bindings (vconcat (cl-loop for (name . core) in imports
+                                    append (list name core)))))
     (when (or (file-remote-p path) (not (file-regular-p path)))
       (signal 'wasm-runtime-error '("Expected a local WebAssembly binary file")))
     (wasm--ensure-module)
-    (wasm--native-load path (wasm--timeout))))
+    (wasm--native-load path (wasm--timeout) wasm-runtime-memory-pages bindings)))
 
 (defun wasm-call (core export &rest args)
   "Call EXPORT on CORE with ARGS.
 Pass signed i32 and i64 values as Lisp integers.  A leading unibyte
 string expands to an i32 pointer and length in the module's memory.
-Return a signed integer or nil for a function with no result."
+Pass f32 and f64 values as unsigned integers holding their IEEE 754 bits.
+Use nil for null references and signed i64 integer tokens for externref.
+A non-null funcref is an opaque handle restricted to its original core.
+Return nil for void, a value for one result, or a list in result order."
   (unless (stringp export)
     (signal 'wasm-runtime-error '("Expected an export name string")))
   (let* ((bytes (and (stringp (car args)) (pop args)))
@@ -80,11 +99,11 @@ Return a signed integer or nil for a function with no result."
   (wasm--ensure-module)
   (wasm--native-unload core))
 
-(cl-defmacro with-wasm-core ((var file) &rest body)
-  "Load FILE as VAR, run BODY, and unload the core on exit."
-  (declare (indent 1) (debug ((symbolp form) body)))
+(cl-defmacro with-wasm-core ((var file &optional imports) &rest body)
+  "Load FILE with IMPORTS as VAR, run BODY, and unload the core on exit."
+  (declare (indent 1) (debug ((symbolp form &optional form) body)))
   (let ((core (make-symbol "core")))
-    `(let* ((,core (wasm-load ,file))
+    `(let* ((,core (wasm-load ,file ,imports))
             (,var ,core))
        (unwind-protect
            (progn ,@body)

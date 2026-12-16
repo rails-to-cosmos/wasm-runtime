@@ -1,0 +1,69 @@
+#+title: Native interface performance, 16 December 2026
+
+* Existing calls
+
+Median time per operation in microseconds. Change compares elapsed time
+against the previous native interface.
+
+| Workload                 |  3161b75 | Extended | Change |
+|--------------------------+----------+----------+--------|
+| Load, add and unload     |  838.915 |  856.501 | +2.10% |
+| Add on a loaded instance |    1.433 |    1.441 | +0.52% |
+| Count over 256 bytes     |    9.751 |    9.696 | -0.56% |
+
+Load time increased in both rounds. Each load now validates the memory
+limit, prepares import bindings and inspects the compiled module's imports.
+The measurement includes all three costs. The two warm workloads changed
+direction between rounds. Neither showed a consistent gain or loss.
+
+* New calls
+
+| Workload                                        | Median µs |
+|-------------------------------------------------+-----------|
+| Return an ordered i32 and i64 pair               |     1.498 |
+| Select the f64 bit pattern for negative zero     |     1.868 |
+| Select one of two previously used external tokens |     2.258 |
+| Load, grow, link and close three instances       |  1420.919 |
+
+The first three measurements use 5,000 calls per trial on loaded cores.
+The external-reference case reuses two tokens. Lookup scans the store's
+token list, so this timing does not cover large sets of distinct tokens.
+The last case repeats 30 times per trial. Each importer must compile
+against the provider's engine. The final instance reads the shared memory
+size after both providers close. The baseline lacks these operations.
+
+* Measurement method
+
+The baseline is [[https://github.com/rails-to-cosmos/wasm-runtime/tree/3161b75][3161b75]]. Both revisions used Emacs 31.2, byte-compiled
+Lisp, Apple Clang 21.0.0 at =-O3= and the static Wasmtime 51.0.0 C API
+on an Apple M3 Pro running macOS 27.0.1. No time budget was specified.
+
+Each [[file:bench.el][common workload]] uses 28 trials per revision across two rounds.
+The [[file:extended.el][additional workloads]] use seven trials per round. Each trial
+checks the return values. Times include conversion and cleanup in the
+measured operation. Startup, package loading and explicit collections
+between workloads are excluded. The [[file:interface.csv][samples]] use microseconds per
+operation. Empty cells indicate workloads outside that run.
+
+From a checkout with =WASMTIME_DIR= exported as an absolute directory,
+run the following commands. Results cover this host only. Peak memory,
+other architectures and Org Glance replay remain unmeasured.
+
+#+begin_src sh
+set -eu
+out=$(mktemp -d)
+mkdir "$out/base" "$out/candidate"
+git archive 3161b75 | tar xf - -C "$out/base"
+git ls-files -co --exclude-standard -z | tar --null -T - -cf - |
+  tar xf - -C "$out/candidate"
+cd "$out"
+for build in base candidate; do
+  (cd "$build" && make native && emacs -Q --batch -L . -f batch-byte-compile wasm-runtime.el)
+done
+for round in 1 2; do
+  for build in base candidate candidate base; do
+    (cd "$build" && emacs -Q --batch -L . -l docs/perf/bench.el) >> "$build.csv"
+  done
+  (cd candidate && emacs -Q --batch -L . -l docs/perf/extended.el) >> extended.csv
+done
+#+end_src

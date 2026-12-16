@@ -93,7 +93,10 @@
                   "assert_exhaustion" "assert_invalid" "assert_malformed"))
          (counts (make-vector (length kinds) 0))
          (modules (make-hash-table :test 'equal))
-         (failures 0))
+         (wasm-runtime-memory-pages
+          (if (member suite '("call" "memory_grow")) 1024 256))
+         (failures 0)
+         imports)
     (should (equal "module" (alist-get 'type (car commands))))
     (unwind-protect
         (dolist (command commands)
@@ -111,9 +114,11 @@
                      (wasm-unload (gethash nil modules))
                      (remhash nil modules))
                    (let ((file (expand-file-name (alist-get 'filename command) dir)))
-                     (puthash name (wasm-load file) modules)))
+                     (puthash name (wasm-load file imports) modules)))
                   ("register"
-                   (error "Native API cannot register import %s" (alist-get 'as command)))
+                   (push (cons (alist-get 'as command)
+                               (or (gethash name modules) (error "Missing module %s" name)))
+                         imports))
                   (_ (when (and (member suite '("i32" "i64")) (equal kind "assert_return"))
                        (unless (= 1 (length (alist-get 'expected command)))
                          (error "Expected one integer result")))

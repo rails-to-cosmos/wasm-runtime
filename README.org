@@ -37,8 +37,32 @@ Each instance retains its globals and memory. =with-wasm-core= unloads
 it on every exit. For manual ownership, pair =wasm-load= with
 =wasm-unload=. Repeated unloads are safe.
 
-Pass signed =i32= or =i64= integers. An export must return one signed
-integer or void. Void maps to =nil=.
+Pass signed =i32= and =i64= as Lisp integers. Pass and receive =f32=
+and =f64= as unsigned IEEE 754 bit patterns, including the full 64-bit
+range. One result is returned directly, multiple results as a list in
+declared order, and void as =nil=.
+
+Use =nil= for a null =funcref= or =externref=. A non-null =funcref= is
+an opaque handle accepted by its original live core. An =externref= is
+a signed 64-bit integer token with stable identity within its store.
+The store keeps its token roots until it closes.
+
+* Link a memory import
+
+Pass an alist mapping module names to live cores to =(wasm-load file
+imports)= or to =with-wasm-core=. The reader below imports the provider's
+export named =memory= from module =source=.
+
+#+begin_src emacs-lisp
+(with-wasm-core (provider "/path/to/provider.wasm")
+  (with-wasm-core (reader "/path/to/reader.wasm"
+                          (list (cons "source" provider)))
+    (wasm-call reader "size")))
+#+end_src
+
+Wasmtime checks the named memory's type and limits. Linked cores share
+its contents and size. Closing one core leaves the memory available to
+the other linked cores.
 
 * Pass bytes
 
@@ -87,12 +111,20 @@ One 64 KiB page holds one allocation at a time.
 
 * Module constraints and errors
 
-- Load a local, import-free core binary up to 16 MiB. Wasmtime validates
-  it and runs any start function. Each store permits one memory up to 16 MiB.
+- Load a local core binary up to 16 MiB. Wasmtime validates it and runs
+  any start function. One named memory is the only supported import.
+  Guest GC objects and typed or non-nullable references are outside the
+  Lisp interface.
+- =wasm-runtime-memory-pages= caps a new store's memory. It defaults to
+  256 pages (16 MiB) and permits up to 1024 (64 MiB). Linked cores
+  inherit their provider's limit. A store can allocate at most 64
+  instances over its lifetime. Unloading a linked core does not free
+  an instance slot while another handle keeps the store open.
 - Each load or call has 10 million fuel units and a deadline of
   =wasm-runtime-timeout= seconds (default 5). The watchdog covers guest
   execution, including start. Synchronous compilation checks the deadline
   on return.
 - Ordinary traps signal =wasm-runtime-error= and retain state changes.
-  Fuel or deadline exhaustion signals =wasm-runtime-timeout= and
-  discards the instance.
+  Fuel or deadline exhaustion signals =wasm-runtime-timeout= and closes
+  the affected core. Linked cores stay usable and retain any writes to
+  their shared memory.

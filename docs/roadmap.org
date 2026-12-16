@@ -12,18 +12,17 @@ when all its checks pass.
 - [X] Check binary transfers, state isolation, interruption and cleanup.
 - [X] Compare cold loads, warm calls and byte counts in [[file:perf/index.org][performance reports]].
 
-* TODO 2. Extend the native interface
+* DONE 2. Extend the native interface
 
 - [X] Track the [[file:../test/README.org][pinned suite results]] by source line and error category.
-- [ ] Expose multi-value results, floating-point bit patterns and references.
-- [ ] Resolve explicitly supplied memory imports and verify their lifetimes.
-- [ ] Allow the growth tests to request more than 256 pages explicitly.
-- [ ] Pass every executable command in the 19 control flow and memory suites.
+- [X] Expose multi-value results, floating-point bit patterns and references.
+- [X] Resolve explicitly supplied memory imports and verify their lifetimes.
+- [X] Allow the growth tests to request more than 256 pages explicitly.
+- [X] Pass every executable command in the 19 control flow and memory suites.
   Track excluded validation and malformed-input cases separately.
 
-Of the [[file:../test/README.org][169 compatibility failures]], 160 involve unsupported signatures,
-six involve imports or dependent calls and three involve the 16 MiB
-memory limit or resulting memory size.
+The [[file:../test/README.org][21 suites]] cover 6,623 executable commands. ERT runs them by
+default. The report lists 928 excluded commands separately.
 
 * TODO 3. Distribute native builds
 

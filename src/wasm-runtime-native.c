@@ -39,14 +39,35 @@ typedef struct {
   wasm_engine_t* engine;
 } Watchdog;
 
+typedef struct ExternToken {
+  int64_t value;
+  wasmtime_externref_t root;
+  struct ExternToken* next;
+} ExternToken;
+
+// Cores sharing imports retain one store. Wasmtime owns their instances
+// until the last core releases the store.
 typedef struct {
   wasm_engine_t* engine;
   wasmtime_store_t* store;
   wasmtime_context_t* context;
-  wasmtime_instance_t instance;
   Watchdog timer;
+  ExternToken* externrefs;
+  size_t memory_limit;
+  size_t cores;
+} Store;
+
+typedef struct {
+  Store* owner;
+  wasmtime_instance_t instance;
+  size_t handles;
   bool live;
 } Core;
+
+typedef struct {
+  Core* origin;
+  wasmtime_func_t function;
+} FuncRef;
 
 static intmax_t live_cores;
 
@@ -195,7 +216,7 @@ static void StopWatchdog(Watchdog* timer) {
   timer->started = false;
 }
 
-static bool BeginExecution(Core* guest, struct timespec until,
+static bool BeginExecution(Store* owner, struct timespec until,
                            Failure* problem) {
   if (Expired(until)) {
     *problem =
@@ -203,14 +224,14 @@ static bool BeginExecution(Core* guest, struct timespec until,
     return false;
   }
   wasmtime_error_t* error =
-      wasmtime_context_set_fuel(guest->context, FUEL_LIMIT);
+      wasmtime_context_set_fuel(owner->context, FUEL_LIMIT);
   if (error) {
     CaptureFailure(problem, error, NULL);
     return false;
   }
-  Watchdog* timer = &guest->timer;
+  Watchdog* timer = &owner->timer;
   pthread_mutex_lock(&timer->lock);
-  wasmtime_context_set_epoch_deadline(guest->context, 1);
+  wasmtime_context_set_epoch_deadline(owner->context, 1);
   timer->deadline = until;
   timer->armed = true;
   pthread_cond_signal(&timer->wake);
@@ -218,9 +239,9 @@ static bool BeginExecution(Core* guest, struct timespec until,
   return true;
 }
 
-static bool EndExecution(Core* guest, struct timespec until, bool success,
+static bool EndExecution(Store* owner, struct timespec until, bool success,
                          Failure* problem) {
-  Watchdog* timer = &guest->timer;
+  Watchdog* timer = &owner->timer;
   pthread_mutex_lock(&timer->lock);
   timer->armed = false;
   pthread_cond_signal(&timer->wake);
@@ -233,15 +254,25 @@ static bool EndExecution(Core* guest, struct timespec until, bool success,
   return success;
 }
 
-static void CloseCore(Core* guest) {
-  StopWatchdog(&guest->timer);
-  if (guest->store) {
-    wasmtime_store_delete(guest->store);
-    guest->store = NULL;
+static void ReleaseStore(Store* owner) {
+  if (--owner->cores != 0) return;
+  StopWatchdog(&owner->timer);
+  for (ExternToken* token = owner->externrefs; token; token = token->next)
+    wasmtime_externref_unroot(&token->root);
+  if (owner->store) wasmtime_store_delete(owner->store);
+  while (owner->externrefs) {
+    ExternToken* token = owner->externrefs;
+    owner->externrefs = token->next;
+    free(token);
   }
-  if (guest->engine) {
-    wasm_engine_delete(guest->engine);
-    guest->engine = NULL;
+  if (owner->engine) wasm_engine_delete(owner->engine);
+  free(owner);
+}
+
+static void CloseCore(Core* guest) {
+  if (guest->owner) {
+    ReleaseStore(guest->owner);
+    guest->owner = NULL;
   }
   if (guest->live) {
     guest->live = false;
@@ -249,10 +280,20 @@ static void CloseCore(Core* guest) {
   }
 }
 
+static void ReleaseCoreHandle(Core* guest) {
+  if (--guest->handles == 0) free(guest);
+}
+
 static void FinalizeCore(void* pointer) {
   Core* guest = pointer;
   CloseCore(guest);
-  free(guest);
+  ReleaseCoreHandle(guest);
+}
+
+static void FinalizeFuncRef(void* pointer) {
+  FuncRef* reference = pointer;
+  ReleaseCoreHandle(reference->origin);
+  free(reference);
 }
 
 static Core* GetCore(emacs_env* env, emacs_value handle) {
@@ -310,51 +351,146 @@ static bool TimeoutValue(emacs_env* env, emacs_value arg,
   return true;
 }
 
-static bool Instantiate(Core* guest, uint8_t* bytes, size_t size,
-                        struct timespec until, Failure* problem) {
-  wasm_config_t* config = wasm_config_new();
-  if (!config) {
-    snprintf(problem->text, sizeof(problem->text),
-             "Unable to create Wasmtime config");
+static bool GetExport(Core* guest, const char* name, size_t length,
+                      wasmtime_extern_kind_t kind, wasmtime_extern_t* item) {
+  if (!wasmtime_instance_export_get(guest->owner->context, &guest->instance,
+                                    name, length, item))
     return false;
+  if (item->kind == kind) return true;
+  wasmtime_extern_delete(item);
+  return false;
+}
+
+static Store* NewStore(Failure* problem) {
+  Store* owner = calloc(1, sizeof(*owner));
+  if (!owner) {
+    snprintf(problem->text, sizeof(problem->text),
+             "Unable to allocate a Wasmtime store");
+    return NULL;
   }
-  wasmtime_config_signals_based_traps_set(config, false);
-  wasmtime_config_consume_fuel_set(config, true);
-  wasmtime_config_epoch_interruption_set(config, true);
-  guest->engine = wasm_engine_new_with_config(config);
-  if (!guest->engine) {
+  owner->cores = 1;
+  wasm_config_t* config = wasm_config_new();
+  if (config) {
+    wasmtime_config_signals_based_traps_set(config, false);
+    wasmtime_config_consume_fuel_set(config, true);
+    wasmtime_config_epoch_interruption_set(config, true);
+    // Keep host external references and exclude guest-created GC objects.
+    wasmtime_config_wasm_gc_set(config, false);
+    owner->engine = wasm_engine_new_with_config(config);
+  }
+  if (!owner->engine) {
     snprintf(problem->text, sizeof(problem->text),
              "Unable to create Wasmtime engine");
-    return false;
+    ReleaseStore(owner);
+    return NULL;
   }
+  return owner;
+}
 
+static wasmtime_module_t* CompileModule(Store* owner, const uint8_t* bytes,
+                                        size_t size, Failure* problem) {
   wasmtime_module_t* module = NULL;
   wasmtime_error_t* error =
-      wasmtime_module_new(guest->engine, bytes, size, &module);
-  if (error) {
-    CaptureFailure(problem, error, NULL);
-    return false;
+      wasmtime_module_new(owner->engine, bytes, size, &module);
+  if (error) CaptureFailure(problem, error, NULL);
+  return module;
+}
+
+static Core* FindProvider(emacs_env* env, emacs_value bindings,
+                          const wasm_name_t* module) {
+  ptrdiff_t length = env->vec_size(env, bindings);
+  for (ptrdiff_t i = 0; i < length; i += 2) {
+    ptrdiff_t size;
+    char* name = CopyUtf8(env, env->vec_get(env, bindings, i), &size);
+    if (!name) return NULL;
+    bool match =
+        (size_t)size - 1 == module->size &&
+        (module->size == 0 || memcmp(name, module->data, module->size) == 0);
+    free(name);
+    if (match) return GetCore(env, env->vec_get(env, bindings, i + 1));
   }
-  guest->store = wasmtime_store_new(guest->engine, NULL, NULL);
-  if (!guest->store || !StartWatchdog(&guest->timer, guest->engine)) {
+  return NULL;
+}
+
+static Core* ResolveMemoryImport(emacs_env* env, emacs_value bindings,
+                                 const wasm_importtype_t* import,
+                                 wasmtime_extern_t* memory, Failure* problem) {
+  const wasm_name_t* module = wasm_importtype_module(import);
+  const wasm_name_t* name = wasm_importtype_name(import);
+  Core* provider = FindProvider(env, bindings, module);
+  if (!provider || !provider->live ||
+      !GetExport(provider, name->size ? name->data : "", name->size,
+                 WASMTIME_EXTERN_MEMORY, memory)) {
     snprintf(problem->text, sizeof(problem->text),
-             "Unable to create Wasmtime store or watchdog");
-    wasmtime_module_delete(module);
-    return false;
+             "No live provider exports the requested WebAssembly memory");
+    return NULL;
   }
-  guest->context = wasmtime_store_context(guest->store);
-  wasmtime_store_limiter(guest->store, BYTE_LIMIT, 65536, 1, 16, 1);
-  if (!BeginExecution(guest, until, problem)) {
+  return provider;
+}
+
+static bool Instantiate(emacs_env* env, Core* guest, const uint8_t* bytes,
+                        size_t size, struct timespec until, int64_t pages,
+                        emacs_value bindings, Failure* problem) {
+  guest->owner = NewStore(problem);
+  if (!guest->owner) return false;
+  wasmtime_module_t* module = CompileModule(guest->owner, bytes, size, problem);
+  if (!module) return false;
+  wasm_importtype_vec_t imports;
+  wasmtime_module_imports(module, &imports);
+  wasmtime_extern_t memory;
+  size_t count = imports.size;
+  if (count > 0) {
+    Core* provider = count == 1
+                         ? ResolveMemoryImport(env, bindings, imports.data[0],
+                                               &memory, problem)
+                         : NULL;
+    wasm_importtype_vec_delete(&imports);
     wasmtime_module_delete(module);
-    return false;
+    if (!provider) {
+      if (count > 1)
+        snprintf(problem->text, sizeof(problem->text),
+                 "Only one memory import is supported");
+      return false;
+    }
+    ReleaseStore(guest->owner);
+    guest->owner = provider->owner;
+    guest->owner->cores++;
+    // Wasmtime requires the module and its imports to use the store's engine.
+    module = CompileModule(guest->owner, bytes, size, problem);
+    if (!module) {
+      wasmtime_extern_delete(&memory);
+      return false;
+    }
+  } else {
+    wasm_importtype_vec_delete(&imports);
+    Store* owner = guest->owner;
+    owner->store = wasmtime_store_new(owner->engine, NULL, NULL);
+    if (!owner->store || !StartWatchdog(&owner->timer, owner->engine)) {
+      snprintf(problem->text, sizeof(problem->text),
+               "Unable to create Wasmtime store or watchdog");
+      wasmtime_module_delete(module);
+      return false;
+    }
+    owner->context = wasmtime_store_context(owner->store);
+    owner->memory_limit = (size_t)pages * 65536;
+    wasmtime_store_limiter(owner->store, (int64_t)owner->memory_limit, 65536,
+                           64, 16, 1);
   }
-  wasm_trap_t* trap = NULL;
-  error = wasmtime_instance_new(guest->context, module, NULL, 0,
-                                &guest->instance, &trap);
+
+  Store* owner = guest->owner;
+  bool ok = BeginExecution(owner, until, problem);
+  if (ok) {
+    wasm_trap_t* trap = NULL;
+    wasmtime_error_t* error =
+        wasmtime_instance_new(owner->context, module, count ? &memory : NULL,
+                              count, &guest->instance, &trap);
+    ok = !error && !trap;
+    if (!ok) CaptureFailure(problem, error, trap);
+    ok = EndExecution(owner, until, ok, problem);
+  }
   wasmtime_module_delete(module);
-  bool ok = !error && !trap;
-  if (!ok) CaptureFailure(problem, error, trap);
-  return EndExecution(guest, until, ok, problem);
+  if (count) wasmtime_extern_delete(&memory);
+  return ok;
 }
 
 static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
@@ -363,6 +499,10 @@ static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   (void)data;
   struct timespec until;
   if (!TimeoutValue(env, args[1], &until)) return NULL;
+  intmax_t pages = env->extract_integer(env, args[2]);
+  if (Pending(env)) return NULL;
+  if (pages < 0 || pages > 1024)
+    return Fail(env, "Expected a memory limit from 0 to 1024 pages");
   ptrdiff_t path_size;
   char* path = CopyUtf8(env, args[0], &path_size);
   if (!path) return NULL;
@@ -378,8 +518,10 @@ static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
     free(bytes);
     return Fail(env, "Unable to allocate a wasm-runtime core");
   }
+  guest->handles = 1;
   Failure problem = {0};
-  bool ok = Instantiate(guest, bytes, size, until, &problem);
+  bool ok =
+      Instantiate(env, guest, bytes, size, until, pages, args[3], &problem);
   free(bytes);
   if (!ok) {
     FinalizeCore(guest);
@@ -393,16 +535,6 @@ static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   guest->live = true;
   live_cores++;
   return handle;
-}
-
-static bool GetExport(Core* guest, const char* name, size_t length,
-                      wasmtime_extern_kind_t kind, wasmtime_extern_t* item) {
-  if (!wasmtime_instance_export_get(guest->context, &guest->instance, name,
-                                    length, item))
-    return false;
-  if (item->kind == kind) return true;
-  wasmtime_extern_delete(item);
-  return false;
 }
 
 static bool GetFunction(Core* guest, const char* name, size_t length,
@@ -421,7 +553,7 @@ static bool GetMemory(Core* guest, wasmtime_memory_t* memory) {
     return false;
   *memory = item.of.memory;
   wasmtime_extern_delete(&item);
-  wasm_memorytype_t* type = wasmtime_memory_type(guest->context, memory);
+  wasm_memorytype_t* type = wasmtime_memory_type(guest->owner->context, memory);
   bool supported =
       !wasmtime_memorytype_is64(type) && !wasmtime_memorytype_isshared(type);
   wasm_memorytype_delete(type);
@@ -433,11 +565,11 @@ static wasmtime_val_t I32(int32_t value) {
 }
 
 static bool Run(Core* guest, const wasmtime_func_t* function,
-                wasmtime_val_t* args, size_t nargs, wasmtime_val_t* result,
-                Failure* problem) {
+                wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results,
+                size_t nresults, Failure* problem) {
   wasm_trap_t* trap = NULL;
   wasmtime_error_t* error = wasmtime_func_call(
-      guest->context, function, args, nargs, result, result ? 1 : 0, &trap);
+      guest->owner->context, function, args, nargs, results, nresults, &trap);
   if (error || trap) {
     CaptureFailure(problem, error, trap);
     return false;
@@ -451,11 +583,38 @@ typedef struct {
   wasmtime_memory_t memory;
 } BufferAbi;
 
-static wasmtime_valtype_kind_t ValueTypeKind(const wasm_valtype_t* type) {
-  // The legacy wasm_valtype_kind cannot represent all Wasmtime types.
+enum { UNSUPPORTED_KIND = UINT8_MAX };
+
+// Convert with Wasmtime's extended types so unsupported SIMD and reference
+// signatures never reach an aborting legacy kind accessor.
+static wasmtime_valkind_t ValueKind(const wasm_valtype_t* type) {
   wasmtime_valtype_t native;
   wasmtime_valtype_new(type, &native);
-  wasmtime_valtype_kind_t kind = native.kind;
+  wasmtime_valkind_t kind = UNSUPPORTED_KIND;
+  switch (native.kind) {
+    case WASMTIME_VALTYPE_KIND_I32:
+      kind = WASMTIME_I32;
+      break;
+    case WASMTIME_VALTYPE_KIND_I64:
+      kind = WASMTIME_I64;
+      break;
+    case WASMTIME_VALTYPE_KIND_F32:
+      kind = WASMTIME_F32;
+      break;
+    case WASMTIME_VALTYPE_KIND_F64:
+      kind = WASMTIME_F64;
+      break;
+    case WASMTIME_VALTYPE_KIND_REF:
+      if (native.reftype.nullable) {
+        if (native.reftype.heaptype.kind == WASMTIME_HEAPTYPE_KIND_EXTERN)
+          kind = WASMTIME_EXTERNREF;
+        if (native.reftype.heaptype.kind == WASMTIME_HEAPTYPE_KIND_FUNC)
+          kind = WASMTIME_FUNCREF;
+      }
+      break;
+    default:
+      break;
+  }
   wasmtime_valtype_delete(&native);
   return kind;
 }
@@ -465,17 +624,19 @@ static bool ResolveBufferAbi(Core* guest, BufferAbi* abi) {
       !GetFunction(guest, "og_alloc", 8, &abi->alloc) ||
       !GetFunction(guest, "og_free", 7, &abi->release))
     return false;
-  wasm_functype_t* alloc = wasmtime_func_type(guest->context, &abi->alloc);
-  wasm_functype_t* release = wasmtime_func_type(guest->context, &abi->release);
+  wasm_functype_t* alloc =
+      wasmtime_func_type(guest->owner->context, &abi->alloc);
+  wasm_functype_t* release =
+      wasmtime_func_type(guest->owner->context, &abi->release);
   const wasm_valtype_vec_t* ap = wasm_functype_params(alloc);
   const wasm_valtype_vec_t* ar = wasm_functype_results(alloc);
   const wasm_valtype_vec_t* rp = wasm_functype_params(release);
   const wasm_valtype_vec_t* rr = wasm_functype_results(release);
   bool ok = ap->size == 1 && ar->size == 1 && rp->size == 2 && rr->size == 0 &&
-            ValueTypeKind(ap->data[0]) == WASMTIME_VALTYPE_KIND_I32 &&
-            ValueTypeKind(ar->data[0]) == WASMTIME_VALTYPE_KIND_I32 &&
-            ValueTypeKind(rp->data[0]) == WASMTIME_VALTYPE_KIND_I32 &&
-            ValueTypeKind(rp->data[1]) == WASMTIME_VALTYPE_KIND_I32;
+            ValueKind(ap->data[0]) == WASMTIME_I32 &&
+            ValueKind(ar->data[0]) == WASMTIME_I32 &&
+            ValueKind(rp->data[0]) == WASMTIME_I32 &&
+            ValueKind(rp->data[1]) == WASMTIME_I32;
   wasm_functype_delete(alloc);
   wasm_functype_delete(release);
   return ok;
@@ -502,19 +663,20 @@ static bool DecodeBuffer(uint8_t* bytes, size_t length, size_t* size) {
 
 static bool RunWithBuffer(Core* guest, const wasmtime_func_t* function,
                           BufferAbi* abi, wasmtime_val_t* args, size_t nargs,
-                          wasmtime_val_t* result, const uint8_t* bytes,
-                          size_t size, Failure* problem) {
+                          wasmtime_val_t* results, size_t nresults,
+                          const uint8_t* bytes, size_t size, Failure* problem) {
   args[1] = I32((int32_t)size);
-  if (!Run(guest, &abi->alloc, args + 1, 1, args, problem)) return false;
+  if (!Run(guest, &abi->alloc, args + 1, 1, args, 1, problem)) return false;
 
   size_t offset = (uint32_t)args[0].of.i32;
-  size_t length = wasmtime_memory_data_size(guest->context, &abi->memory);
+  size_t length =
+      wasmtime_memory_data_size(guest->owner->context, &abi->memory);
   bool ok = offset <= length && size <= length - offset;
   if (ok) {
     if (size)
-      memcpy(wasmtime_memory_data(guest->context, &abi->memory) + offset, bytes,
-             size);
-    ok = Run(guest, function, args, nargs, result, problem);
+      memcpy(wasmtime_memory_data(guest->owner->context, &abi->memory) + offset,
+             bytes, size);
+    ok = Run(guest, function, args, nargs, results, nresults, problem);
   } else {
     snprintf(problem->text, sizeof(problem->text),
              "Guest allocation is out of memory bounds");
@@ -522,7 +684,7 @@ static bool RunWithBuffer(Core* guest, const wasmtime_func_t* function,
 
   if (!problem->timeout) {
     Failure cleanup = {0};
-    if (!Run(guest, &abi->release, args, 2, NULL, &cleanup)) {
+    if (!Run(guest, &abi->release, args, 2, NULL, 0, &cleanup)) {
       if (ok || cleanup.timeout)
         *problem = cleanup;
       else {
@@ -536,36 +698,226 @@ static bool RunWithBuffer(Core* guest, const wasmtime_func_t* function,
   return ok;
 }
 
-static bool ConvertArguments(emacs_env* env, const wasm_valtype_vec_t* params,
-                             size_t leading, wasmtime_val_t* values,
-                             emacs_value* args) {
-  for (size_t i = leading; i < params->size; i++) {
-    emacs_value arg = args[i - leading];
-    wasmtime_valtype_kind_t kind = ValueTypeKind(params->data[i]);
-    if (kind != WASMTIME_VALTYPE_KIND_I32 &&
-        kind != WASMTIME_VALTYPE_KIND_I64) {
-      Fail(env,
-           "Expected signed integer arguments matching the Wasm signature");
-      return false;
-    }
-    intmax_t value = env->extract_integer(env, arg);
-    if (Pending(env)) {
-      env->non_local_exit_clear(env);
-      Fail(env, "Expected a Lisp integer within signed i64 range");
-      return false;
-    }
-    if (kind == WASMTIME_VALTYPE_KIND_I32) {
-      if (value < INT32_MIN || value > INT32_MAX) {
-        Fail(env, "WebAssembly integer argument exceeds signed i32 range");
-        return false;
-      }
-      values[i] = I32((int32_t)value);
-    } else {
-      values[i] =
-          (wasmtime_val_t){.kind = WASMTIME_I64, .of.i64 = (int64_t)value};
-    }
+enum { U64_LIMBS = sizeof(uint64_t) / sizeof(emacs_limb_t) };
+
+static bool ExtractBits(emacs_env* env, emacs_value arg, uint64_t* bits) {
+  emacs_limb_t limbs[U64_LIMBS] = {0};
+  ptrdiff_t count = U64_LIMBS;
+  int sign;
+  if (!env->extract_big_integer(env, arg, &sign, &count, limbs) || sign < 0) {
+    if (Pending(env)) env->non_local_exit_clear(env);
+    Fail(env, "Expected an unsigned integer bit pattern");
+    return false;
+  }
+  *bits = 0;
+  if (sign > 0) {
+    for (ptrdiff_t i = 0; i < count; i++)
+      *bits |= (uint64_t)limbs[i] << (i * sizeof(emacs_limb_t) * CHAR_BIT);
   }
   return true;
+}
+
+static emacs_value MakeBits(emacs_env* env, uint64_t bits) {
+  if (bits <= INTMAX_MAX) return env->make_integer(env, (intmax_t)bits);
+  emacs_limb_t limbs[U64_LIMBS];
+  for (size_t i = 0; i < U64_LIMBS; i++)
+    limbs[i] = (emacs_limb_t)(bits >> (i * sizeof(emacs_limb_t) * CHAR_BIT));
+  return env->make_big_integer(env, 1, U64_LIMBS, limbs);
+}
+
+static bool ExtractSigned(emacs_env* env, emacs_value arg, int64_t* result) {
+  intmax_t value = env->extract_integer(env, arg);
+  if (Pending(env)) {
+    env->non_local_exit_clear(env);
+    Fail(env, "Expected a Lisp integer within signed i64 range");
+    return false;
+  }
+  *result = (int64_t)value;
+  return true;
+}
+
+static bool GetExternRef(emacs_env* env, Store* owner, int64_t value,
+                         wasmtime_externref_t* result) {
+  ExternToken* token = owner->externrefs;
+  while (token && token->value != value) token = token->next;
+  if (!token) {
+    token = malloc(sizeof(*token));
+    if (!token ||
+        !wasmtime_externref_new(owner->context, token, NULL, &token->root)) {
+      free(token);
+      Fail(env, "Unable to allocate an external reference");
+      return false;
+    }
+    token->value = value;
+    token->next = owner->externrefs;
+    owner->externrefs = token;
+  }
+  wasmtime_externref_clone(&token->root, result);
+  return true;
+}
+
+static bool GetFuncRef(emacs_env* env, Core* guest, emacs_value arg,
+                       wasmtime_func_t* result) {
+  if (!env->eq(env, env->type_of(env, arg), env->intern(env, "user-ptr")) ||
+      env->get_user_finalizer(env, arg) != FinalizeFuncRef) {
+    Fail(env, "Expected a WebAssembly function reference");
+    return false;
+  }
+  FuncRef* reference = env->get_user_ptr(env, arg);
+  if (!reference || reference->origin != guest) {
+    Fail(env, "Function reference belongs to a different or unloaded core");
+    return false;
+  }
+  *result = reference->function;
+  return true;
+}
+
+static bool ConvertArgument(emacs_env* env, Core* guest,
+                            wasmtime_valkind_t kind, emacs_value arg,
+                            wasmtime_val_t* value) {
+  int64_t integer;
+  uint64_t bits;
+  wasmtime_val_t converted = {.kind = kind};
+  switch (kind) {
+    case WASMTIME_I32:
+    case WASMTIME_I64:
+      if (!ExtractSigned(env, arg, &integer)) return false;
+      if (kind == WASMTIME_I32) {
+        if (integer < INT32_MIN || integer > INT32_MAX) {
+          Fail(env, "WebAssembly integer argument exceeds signed i32 range");
+          return false;
+        }
+        converted.of.i32 = (int32_t)integer;
+      } else {
+        converted.of.i64 = integer;
+      }
+      break;
+    case WASMTIME_F32:
+    case WASMTIME_F64:
+      if (!ExtractBits(env, arg, &bits)) return false;
+      if (kind == WASMTIME_F32) {
+        if (bits > UINT32_MAX) {
+          Fail(env, "Bit pattern exceeds f32 width");
+          return false;
+        }
+        uint32_t single = (uint32_t)bits;
+        memcpy(&converted.of.f32, &single, sizeof(single));
+      } else {
+        memcpy(&converted.of.f64, &bits, sizeof(bits));
+      }
+      break;
+    case WASMTIME_EXTERNREF:
+      if (env->is_not_nil(env, arg)) {
+        if (!ExtractSigned(env, arg, &integer) ||
+            !GetExternRef(env, guest->owner, integer, &converted.of.externref))
+          return false;
+      } else {
+        wasmtime_externref_set_null(&converted.of.externref);
+      }
+      break;
+    case WASMTIME_FUNCREF:
+      if (env->is_not_nil(env, arg)) {
+        if (!GetFuncRef(env, guest, arg, &converted.of.funcref)) return false;
+      } else {
+        wasmtime_funcref_set_null(&converted.of.funcref);
+      }
+      break;
+    default:
+      Fail(env, "Unsupported WebAssembly argument type");
+      return false;
+  }
+  *value = converted;
+  return true;
+}
+
+static bool ConvertArguments(emacs_env* env, Core* guest,
+                             const wasm_valtype_vec_t* params, size_t leading,
+                             wasmtime_val_t* values, emacs_value* args) {
+  for (size_t i = leading; i < params->size; i++) {
+    if (!ConvertArgument(env, guest, ValueKind(params->data[i]),
+                         args[i - leading], &values[i]))
+      return false;
+  }
+  return true;
+}
+
+static bool SupportedResults(const wasm_valtype_vec_t* results) {
+  for (size_t i = 0; i < results->size; i++) {
+    if (ValueKind(results->data[i]) == UNSUPPORTED_KIND) return false;
+  }
+  return true;
+}
+
+static emacs_value ExportFuncRef(emacs_env* env, Core* guest,
+                                 wasmtime_func_t function) {
+  if (wasmtime_funcref_is_null(&function)) return env->intern(env, "nil");
+  FuncRef* reference = malloc(sizeof(*reference));
+  if (!reference) return Fail(env, "Unable to allocate a function reference");
+  *reference = (FuncRef){.origin = guest, .function = function};
+  guest->handles++;
+  emacs_value handle = env->make_user_ptr(env, FinalizeFuncRef, reference);
+  if (Pending(env)) {
+    FinalizeFuncRef(reference);
+    return NULL;
+  }
+  return handle;
+}
+
+static emacs_value ExportExternRef(emacs_env* env, Store* owner,
+                                   const wasmtime_externref_t* ref) {
+  if (wasmtime_externref_is_null(ref)) return env->intern(env, "nil");
+  const void* data = wasmtime_externref_data(owner->context, ref);
+  for (ExternToken* token = owner->externrefs; token; token = token->next) {
+    if (token == data) return env->make_integer(env, token->value);
+  }
+  return Fail(
+      env, "WebAssembly returned an external reference without a host token");
+}
+
+static emacs_value ConvertResult(emacs_env* env, Core* guest,
+                                 const wasmtime_val_t* result) {
+  switch (result->kind) {
+    case WASMTIME_I32:
+      return env->make_integer(env, result->of.i32);
+    case WASMTIME_I64:
+      return env->make_integer(env, result->of.i64);
+    case WASMTIME_F32: {
+      uint32_t bits;
+      memcpy(&bits, &result->of.f32, sizeof(bits));
+      return MakeBits(env, bits);
+    }
+    case WASMTIME_F64: {
+      uint64_t bits;
+      memcpy(&bits, &result->of.f64, sizeof(bits));
+      return MakeBits(env, bits);
+    }
+    case WASMTIME_EXTERNREF:
+      return ExportExternRef(env, guest->owner, &result->of.externref);
+    case WASMTIME_FUNCREF:
+      return ExportFuncRef(env, guest, result->of.funcref);
+    default:
+      return Fail(env, "Unsupported WebAssembly result type");
+  }
+}
+
+static emacs_value ConvertResults(emacs_env* env, Core* guest,
+                                  const wasmtime_val_t* results, size_t count) {
+  if (count == 1) return ConvertResult(env, guest, results);
+  emacs_value result = env->intern(env, "nil");
+  for (size_t i = count; i > 0; i--) {
+    emacs_value value = ConvertResult(env, guest, &results[i - 1]);
+    if (Pending(env)) return NULL;
+    emacs_value pair[] = {value, result};
+    result = env->funcall(env, env->intern(env, "cons"), 2, pair);
+    if (Pending(env)) return NULL;
+  }
+  return result;
+}
+
+static void UnrootValues(wasmtime_val_t* values, size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    if (values[i].kind == WASMTIME_EXTERNREF) wasmtime_val_unroot(&values[i]);
+  }
 }
 
 static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
@@ -588,30 +940,29 @@ static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   bool byte_call = env->is_not_nil(env, args[3]);
   size_t leading = byte_call ? 2 : 0;
   size_t count = (size_t)(nargs - 4) + leading;
-  wasm_functype_t* type = wasmtime_func_type(guest->context, &function);
+  wasm_functype_t* type = wasmtime_func_type(guest->owner->context, &function);
   const wasm_valtype_vec_t* params = wasm_functype_params(type);
   const wasm_valtype_vec_t* results = wasm_functype_results(type);
   size_t nresults = results->size;
-  wasmtime_valtype_kind_t output_kind = nresults == 1
-                                            ? ValueTypeKind(results->data[0])
-                                            : WASMTIME_VALTYPE_KIND_I32;
   if (params->size != count ||
-      (byte_call &&
-       (ValueTypeKind(params->data[0]) != WASMTIME_VALTYPE_KIND_I32 ||
-        ValueTypeKind(params->data[1]) != WASMTIME_VALTYPE_KIND_I32)) ||
-      nresults > 1 ||
-      (output_kind != WASMTIME_VALTYPE_KIND_I32 &&
-       output_kind != WASMTIME_VALTYPE_KIND_I64)) {
+      (byte_call && (ValueKind(params->data[0]) != WASMTIME_I32 ||
+                     ValueKind(params->data[1]) != WASMTIME_I32)) ||
+      !SupportedResults(results)) {
     wasm_functype_delete(type);
     return Fail(env,
                 "Unsupported WebAssembly call signature or argument count");
   }
   wasmtime_val_t* values = count ? calloc(count, sizeof(*values)) : NULL;
-  if (count && !values) {
+  wasmtime_val_t single = {0};
+  wasmtime_val_t* output =
+      nresults <= 1 ? &single : calloc(nresults, sizeof(*output));
+  if ((count && !values) || !output) {
+    free(values);
+    if (nresults > 1) free(output);
     wasm_functype_delete(type);
-    return Fail(env, "Unable to allocate WebAssembly call arguments");
+    return Fail(env, "Unable to allocate WebAssembly call values");
   }
-  bool ok = ConvertArguments(env, params, leading, values, args + 4);
+  bool ok = ConvertArguments(env, guest, params, leading, values, args + 4);
   wasm_functype_delete(type);
 
   uint8_t* bytes = NULL;
@@ -627,34 +978,34 @@ static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
       ptrdiff_t length;
       bytes = (uint8_t*)CopyUtf8(env, args[3], &length);
       ok = bytes && DecodeBuffer(bytes, (size_t)length - 1, &size) &&
-           size <= BYTE_LIMIT;
+           size <= guest->owner->memory_limit;
       if (!ok && !Pending(env)) Fail(env, "Invalid or oversized byte buffer");
     }
   }
 
   Failure problem = {0};
-  wasmtime_val_t storage;
-  wasmtime_val_t* result = nresults ? &storage : NULL;
   if (ok) {
-    ok = BeginExecution(guest, until, &problem);
+    ok = BeginExecution(guest->owner, until, &problem);
     if (ok) {
       ok = byte_call ? RunWithBuffer(guest, &function, &abi, values, count,
-                                     result, bytes, size, &problem)
-                     : Run(guest, &function, values, count, result, &problem);
-      ok = EndExecution(guest, until, ok, &problem);
+                                     output, nresults, bytes, size, &problem)
+                     : Run(guest, &function, values, count, output, nresults,
+                           &problem);
+      ok = EndExecution(guest->owner, until, ok, &problem);
     }
   }
+  UnrootValues(values, count);
   free(values);
   free(bytes);
+  emacs_value lisp_result =
+      ok ? ConvertResults(env, guest, output, nresults) : NULL;
+  UnrootValues(output, nresults);
+  if (nresults > 1) free(output);
   if (!ok) {
     if (problem.timeout) CloseCore(guest);
     return SignalFailure(env, &problem);
   }
-  if (result)
-    return env->make_integer(env, output_kind == WASMTIME_VALTYPE_KIND_I64
-                                      ? result->of.i64
-                                      : result->of.i32);
-  return env->intern(env, "nil");
+  return lisp_result;
 }
 
 static emacs_value UnloadCore(emacs_env* env, ptrdiff_t nargs,
@@ -687,7 +1038,7 @@ static void Bind(emacs_env* env, const char* name, ptrdiff_t min, ptrdiff_t max,
 
 int emacs_module_init(struct emacs_runtime* runtime) {
   emacs_env* env = runtime->get_environment(runtime);
-  Bind(env, "wasm--native-load", 2, 2, LoadCore);
+  Bind(env, "wasm--native-load", 4, 4, LoadCore);
   Bind(env, "wasm--native-call", 4, emacs_variadic_function, CallCore);
   Bind(env, "wasm--native-unload", 1, 1, UnloadCore);
   Bind(env, "wasm--native-live-cores", 0, 0, CountCores);

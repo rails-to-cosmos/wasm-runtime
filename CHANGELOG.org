@@ -2,6 +2,18 @@
 
 * Unreleased
 
+* 0.3.0.0.20261216.0
+
+** Added
+
+- =wasm-call= accepts raw floating-point bit patterns and nullable
+  references and returns multiple results in declared order.
+- =wasm-load= and =with-wasm-core= accept one named memory import from
+  a live core. Linked cores share memory until the last handle closes.
+- =wasm-runtime-memory-pages= sets the memory limit for a new store.
+- =make check= runs all 21 pinned upstream suites, including control
+  flow and memory operations.
+
 * 0.2.0.0.20261216.0
 
 ** Changed

@@ -3,37 +3,54 @@
 The [Lisp interface](../../wasm-runtime.el) loads the adjacent
 [dynamic module](../../src/wasm-runtime-native.c). The module links
 Wasmtime statically and runs synchronously inside Emacs without a
-helper process. Each Lisp handle holds an Emacs user pointer to one
-engine, store, instance and watchdog.
+helper process. Each Lisp handle holds an Emacs user pointer to an
+instance. Unlinked instances get their own store, engine and watchdog.
 
-## Loading and limits
+## Loading and sharing memory
 
 `wasm-load` reads and compiles a local binary. Explicit traps keep
-Wasmtime from installing signal handlers in Emacs. The store permits
-one memory up to 16 MiB. Instantiation supplies no host imports.
+Wasmtime from installing signal handlers in Emacs. Wasmtime validates
+the module and runs any start function. The deadline covers file I/O and
+compilation, with a check after synchronous compilation returns.
 
-The deadline includes file I/O and compilation. The module checks it
-after synchronous compilation returns. Before instantiation or a call,
-the module sets fuel and the relative epoch deadline, then arms the
-watchdog. The watchdog uses a monotonic clock, advances only its own
-engine's epoch and never calls Emacs. Completion disarms it.
+When a module declares a memory import, the native module looks up its
+module name in the supplied alist and resolves the named memory export.
+It compiles the consumer for the provider's engine, then instantiates
+in the provider's store. Wasmtime checks the import's type and limits.
+Loads without imports still create independent stores.
 
-## Counting a byte
+The provider and its consumers share the same memory and can re-export
+it. A store permits one memory, with a default cap of 256 pages and a
+configurable maximum of 1024 pages. It keeps allocated instances until
+the last core closes and allows 64 instance slots over its lifetime.
+Closing one handle leaves the other instances and their memory usable.
 
-1. `wasm-call` resolves the export and checks the signed integer
-   parameters and result against the Wasmtime signature.
-2. Lisp maps the leading unibyte string to Latin-1 code points.
-   The module recovers the bytes through Emacs's UTF-8 API and
-   checks guest memory and both allocator signatures.
-3. After `og_alloc`, the module checks the range against current
-   memory, copies the bytes and calls the counter with pointer,
-   length and target byte.
-4. The module calls `og_free` on return or ordinary trap. Ordinary traps
-   preserve state changes. Fuel or deadline exhaustion discards the core.
+## Tracing a typed call
 
-`with-wasm-core` calls `wasm-unload` on return, error or quit.
-Unload joins the watchdog and releases the store and engine.
-The finalizer does the same for unreachable handles.
+1. `wasm-call` resolves the export and checks the requested arguments
+   and results against its Wasmtime signature before executing guest code.
+   Integer widths are checked, and floating-point values are transferred
+   as unsigned bits without converting them to Lisp floats.
+2. Null references map to `nil`. A non-null function reference can only
+   go back to its originating live core. Its handle retains the identity
+   used for that check. External-reference integers map to store-local
+   tokens rooted for the store's lifetime. Each invocation releases its
+   temporary argument and result roots after conversion.
+3. The native module sets fuel and the relative epoch deadline, then
+   arms the store's watchdog. The watchdog uses a monotonic clock,
+   advances only its engine's epoch and never calls Emacs. Completion
+   disarms it. Results are returned in declared order.
+4. For a leading unibyte buffer, the module checks the store's memory
+   limit and the allocator signatures before invoking the allocator.
+   It copies the bytes within the validated allocation and passes
+   its pointer and length. It calls `og_free` after return or an
+   ordinary trap.
 
-See the [API and limits](../../README.org), [tests](../../test/README.org)
-and [measured load and call costs](../perf/native.org).
+Ordinary traps preserve state changes. A deadline or fuel trap closes
+only the affected instance handle, and prior writes remain visible
+through linked cores. `with-wasm-core` unloads its core on exit. The
+finalizer performs the same cleanup for unreachable handles. Closing
+the last handle joins the watchdog and releases the store and engine.
+
+See the [Lisp API and limits](../../README.org), [pinned suites](../../test/README.org)
+and [performance reports](../perf/index.org).
