@@ -24,19 +24,16 @@ when all its checks pass.
 The [[file:../test/README.org][21 suites]] cover 6,623 executable commands. ERT runs them by
 default. The report lists 928 excluded commands separately.
 
-* TODO 3. Distribute native builds
+* DONE 3. Distribute native builds
 
-- [ ] Test installation and loading from clean profiles on macOS, Linux and Windows.
-- [ ] Identify artifacts by OS and CPU architecture and verify each against its source.
-- [ ] Validate upgrades and diagnostics for missing or incompatible modules.
+- [X] Test installation and loading from clean profiles on macOS, Linux and Windows.
+- [X] Identify artifacts by OS and CPU architecture and verify each against its source.
+- [X] Validate upgrades and diagnostics for missing or incompatible modules.
 
-* TODO 4. Run a verified F★ module
+Verified on macOS arm64, Linux arm64 and [[https://github.com/rails-to-cosmos/wasm-runtime/actions/runs/49918346134][Windows x86-64]].
+See the [[file:releases.org][distribution checks]] and [[file:perf/distribution.org][first-call measurements]].
 
-- [ ] Verify a byte counter in F★ and extract C through KaRaMeL.
-- [ ] Compile an import-free module and document the toolchain versions.
-- [ ] Compare its output with =cl-count= on empty buffers and all byte values.
-
-* TODO 5. Evaluate Org Glance log replay
+* TODO 4. Evaluate Org Glance log replay
 
 - [ ] Define how the guest returns record indices.
 - [ ] Match Lisp replay order, tombstones, counts and maximum sequence across batches.

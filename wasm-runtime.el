@@ -1,6 +1,6 @@
 ;;; wasm-runtime.el --- Run WebAssembly in Wasmtime -*- lexical-binding: t -*-
 
-;; Version: 0.3.0.1.20261216.0
+;; Version: 0.4.0.0.20261216.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 
@@ -12,6 +12,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'rx)
 
 (defgroup wasm-runtime nil
   "Run WebAssembly in Wasmtime."
@@ -34,21 +35,102 @@ A linked instance inherits its provider's store limit."
 (declare-function wasm--native-call "wasm-runtime-native" (core export timeout bytes &rest args))
 (declare-function wasm--native-unload "wasm-runtime-native" (core))
 
+(declare-function wasm--native-abi "wasm-runtime-native" ())
+
+(defconst wasm--runtime-directory
+  (file-truename (file-name-directory (or load-file-name buffer-file-name)))
+  "Directory containing the Lisp interface.")
+
 (defconst wasm--module-directory
-  (let* ((root (file-name-directory (or load-file-name buffer-file-name)))
-         (native (expand-file-name "native" root)))
-    (if (file-directory-p native) native root))
+  (let ((native (expand-file-name "native" wasm--runtime-directory)))
+    (if (file-directory-p native) native wasm--runtime-directory))
   "Directory containing the Wasmtime dynamic module.")
+
+(defconst wasm--expected-module-abi 1
+  "Native module ABI required by this Lisp interface.")
+
+(defvar wasm--loaded-native-directory nil
+  "Directory of the native module already loaded into this Emacs.")
+
+(defvar wasm--loaded-native-abi nil
+  "ABI of the native module already loaded into this Emacs.")
+
+(defun wasm--platform ()
+  "Return the native package platform identifier."
+  (let ((cpu (car (split-string system-configuration "-"))))
+    (concat (pcase system-type
+              ('gnu/linux "linux")
+              ('windows-nt "windows")
+              (_ (symbol-name system-type)))
+            "-"
+            (pcase cpu
+              ((or "arm64" "aarch64") "arm64")
+              ((or "x86_64" "amd64") "x86_64")
+              (_ cpu)))))
+
+(defun wasm--manifest-checksum ()
+  "Verify the installed package's platform and return its module digest."
+  (let ((manifest (expand-file-name "wasm-runtime-native.manifest"
+                                   wasm--runtime-directory))
+        (package (expand-file-name "wasm-runtime-pkg.el" wasm--runtime-directory)))
+    (when (or (file-exists-p manifest) (file-exists-p package))
+      (unless (file-readable-p manifest)
+        (signal 'wasm-runtime-error
+                '("Missing native module integrity manifest. Reinstall wasm-runtime.")))
+      (pcase-let ((`(,platform . ,digest)
+                   (with-temp-buffer
+                     (insert-file-contents manifest)
+                     (goto-char (point-min))
+                     (unless (looking-at
+                              (rx "platform " (group (+ (any "a-z0-9_-"))) "\n"
+                                  "sha256 " (group (= 64 (any "0-9a-f"))) "\n" eos))
+                       (signal 'wasm-runtime-error
+                               '("Invalid native module integrity manifest. Reinstall wasm-runtime.")))
+                     (cons (match-string 1) (match-string 2)))))
+        (unless (equal platform (wasm--platform))
+          (signal 'wasm-runtime-error
+                  (list (format "Incompatible native module for %s. Install a package for %s."
+                                platform (wasm--platform)))))
+        digest))))
+
+(defun wasm--verify-native (module digest)
+  "Check MODULE against DIGEST when it came from an installed package."
+  (when (and digest
+             (not (equal digest
+                         (with-temp-buffer
+                           (set-buffer-multibyte nil)
+                           (insert-file-contents-literally module)
+                           (secure-hash 'sha256 (current-buffer))))))
+    (signal 'wasm-runtime-error
+            '("Native module integrity check failed. Reinstall wasm-runtime."))))
 
 (defun wasm--ensure-module ()
   "Load the native backend from the package or source checkout."
-  (unless (fboundp 'wasm--native-load)
+  (unless (and (equal wasm--loaded-native-directory wasm--module-directory)
+               (eql wasm--loaded-native-abi wasm--expected-module-abi))
+    (when (or wasm--loaded-native-directory (fboundp 'wasm--native-load))
+      (signal 'wasm-runtime-error
+              '("Restart Emacs to use the upgraded wasm-runtime native module.")))
     (unless (and (fboundp 'module-load) (bound-and-true-p module-file-suffix))
       (signal 'wasm-runtime-error '("This Emacs lacks dynamic module support")))
-    (condition-case err
-        (module-load (expand-file-name (concat "wasm-runtime-native" module-file-suffix)
-                                      wasm--module-directory))
-      (error (signal 'wasm-runtime-error (list (error-message-string err)))))))
+    (let ((digest (wasm--manifest-checksum))
+          (module (expand-file-name (concat "wasm-runtime-native" module-file-suffix)
+                                    wasm--module-directory)))
+      (unless (file-readable-p module)
+        (signal 'wasm-runtime-error
+                '("Missing wasm-runtime native module. Reinstall the package or run make native.")))
+      (wasm--verify-native module digest)
+      (condition-case err
+          (module-load module)
+        (error (signal 'wasm-runtime-error
+                       (list (format "Incompatible wasm-runtime native module. Reinstall the package. %s"
+                                     (error-message-string err))))))
+      (unless (and (fboundp 'wasm--native-abi)
+                   (eql (wasm--native-abi) wasm--expected-module-abi))
+        (signal 'wasm-runtime-error
+                '("Incompatible wasm-runtime native module ABI. Reinstall the package and restart Emacs.")))
+      (setq wasm--loaded-native-directory wasm--module-directory
+            wasm--loaded-native-abi wasm--expected-module-abi))))
 
 (defun wasm--timeout ()
   "Return the positive native timeout as a Lisp float."

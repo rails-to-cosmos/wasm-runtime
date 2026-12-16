@@ -10,11 +10,18 @@ Use Emacs 29.1 or later with module support, a C compiler and the
 [[https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.0][Wasmtime 51.0.0 C API]] for your OS and CPU. Extract the archive into
 =wasmtime/= or set =WASMTIME_DIR= to its root. If header discovery
 fails, set =EMACS_INCLUDE_DIR= to the directory containing =emacs-module.h=.
+On Windows, build from an MSYS2 UCRT64 shell with the MinGW C API archive.
+
+For the rails-to-cosmos ELPA source package, run =make native= in the
+installed package directory after each install or upgrade. Set
+=WASMTIME_DIR= as above. Restart Emacs if the old module was loaded.
+
+For a full source checkout, run the following commands.
 
 #+begin_src sh
 make native
 make check
-make package
+make dist
 #+end_src
 
 =make native= links Wasmtime statically. To run from source, add the
@@ -22,10 +29,17 @@ checkout to =load-path=. Keep =wasm-runtime.el= beside the native module.
 =make check= and =make test= compile the code and run [[file:test/README.org][ERT]].
 
 =make package= bundles the Lisp interface, native module, metadata and
-Wasmtime license in =dist/packages/=. Set =PACKAGE_OUTPUT= to override
-the output directory. Install the tarball with =package-install-file= on
-the same OS and CPU architecture. Keep the module in the package’s
-=native/= subdirectory.
+Wasmtime license. It writes the tarball and its SHA-256 checksum under
+=dist/packages/<os>-<cpu>/=, such as =darwin-arm64=, =linux-x86_64=,
+or =windows-x86_64=. Set =PACKAGE_OUTPUT= to change the parent directory.
+=make dist= also installs and checks its tarball in a fresh Emacs profile.
+=make check-package= runs the same check with temporary output.
+
+Use =package-install-file= on the matching OS and CPU. Emacs checks the
+package's platform and native module digest the first time you call the
+runtime. If the previous version already loaded its native module in
+this session, restart Emacs after upgrading. See [[file:docs/releases.org][release verification]]
+for the archive and source checksums.
 
 * Call an export
 

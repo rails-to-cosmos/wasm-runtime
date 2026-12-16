@@ -1,0 +1,51 @@
+name: Windows native package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/windows-native]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Preserve source bytes
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        with:
+          msystem: UCRT64
+          cache: false
+          install: >-
+            make tar unzip curl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-emacs
+      - name: Verify Wasmtime 51.0.0 for MinGW
+        shell: msys2 {0}
+        run: |
+          set -eu
+          sdk=wasmtime-v51.0.0-x86_64-mingw-c-api
+          curl -fsSL --retry 3 "https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.0/$sdk.zip" -o sdk.zip
+          echo "7380597d71b0a6ccbe19cdb0fa53dde11fcae7ce68915dd84eab650cedc6f64c  sdk.zip" | sha256sum -c -
+          unzip -q sdk.zip
+          mv "$sdk" wasmtime
+          rm sdk.zip
+      - name: Test source and installed package
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          emacs --version
+          gcc --version
+          if ! make check check-package 2>&1 | tee build.log; then
+            # Surface the failure in the check summary.
+            tail -25 build.log | while IFS= read -r line; do
+              printf '::error::%s\n' "$line"
+            done
+            exit 1
+          fi

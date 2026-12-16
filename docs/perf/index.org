@@ -1,4 +1,5 @@
 #+title: Performance reports
 
+- [[file:distribution.org][First use of a packaged native module]]
 - [[file:interface.org][Multi-value calls, references and linked memory]]
 - [[file:native.org][Wasmtime addon versus the original Emacs Lisp interpreter]]

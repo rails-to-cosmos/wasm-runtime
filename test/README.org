@@ -11,8 +11,11 @@ results, reference lifetimes, memory limits and shared memory after
 unload or timeout.
 
 Run =make check-package= to install the tarball in a temporary profile
-and call the compiled addition fixture. The test enables =check-parens=
-during autoload generation to reproduce Paredit's syntax check on Emacs 29.
+and call the compiled addition fixture. The test verifies the platform
+and SHA-256 checksums for the archive, sources and module. It checks
+diagnostics for missing, corrupt and incompatible artifacts and upgrades
+in a running Emacs. Autoload generation runs =check-parens= to reproduce
+Paredit's syntax check on Emacs 29.
 
 * Compatibility report
 

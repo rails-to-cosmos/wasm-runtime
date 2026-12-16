@@ -2,6 +2,18 @@
 
 * Unreleased
 
+* 0.4.0.0.20261216.0
+
+** Added
+
+- In an ELPA source installation, =make native= builds the module and
+  writes its platform and checksum manifest.
+- Build native packages for Windows x86-64 with the MinGW Wasmtime C API.
+- Package archives have OS and CPU directories, SHA-256 sidecars and
+  source digests. =make dist= verifies a fresh installation.
+- The runtime checks the packaged module's platform, digest and ABI and
+  prompts for a restart when an upgrade would reuse a loaded module.
+
 * 0.3.0.1.20261216.0
 
 ** Fixed

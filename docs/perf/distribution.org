@@ -1,0 +1,82 @@
+#+title: Packaged native module verification, 16 December 2026
+
+* First use
+
+On the test Mac, the median first call rose from 9.31 to 90.47 ms.
+Reading the packaged library and verifying its SHA-256 digest took
+82.10 ms in isolation. Emacs performs this check once per process.
+The wrapper checks the loaded module's directory and ABI on later calls.
+
+| Median per operation       | 5db942a | Verified | Change    |
+|----------------------------+---------+----------+-----------|
+| First load, add, unload (ms) |    9.31 |    90.47 | +81.17 ms |
+| Subsequent load, add, unload (µs) | 1607.16 | 1452.00 | -9.65% |
+| Add on a loaded core (µs)  |    1.82 |     1.76 |    -3.29% |
+| Count over 256 bytes (µs)  |   10.50 |    10.32 |    -1.71% |
+
+Subsequent load and byte-count timings changed direction between rounds.
+Treat those differences as noise. No performance budget was specified.
+These measurements exclude package installation, peak memory and other
+platforms. They do not measure startup of Emacs itself.
+
+* Method
+
+We compared [[https://github.com/rails-to-cosmos/wasm-runtime/tree/5db942a][5db942a]] and the distribution build on an Apple M3 Pro,
+macOS 27.0.1, Emacs 31.2, Apple Clang 21.0.0 at =-O3= and the static
+Wasmtime 51.0.0 C API. Both builds used extracted tarballs with
+byte-compiled Lisp.
+
+The [[file:package-load.el][first call]] starts after requiring the wrapper. It loads the i32 guest,
+adds 20 and 22, checks the result and unloads the instance. Each
+measurement uses a fresh Emacs process. The [[file:bench.el][other workloads]] start after
+one untimed invocation in each process. The [[file:distribution.csv][raw samples]] contain 20
+first calls and 28 trials of each subsequent workload per build. Empty
+cells identify operations outside a given trial.
+
+From the candidate checkout, export =WASMTIME_DIR= as an absolute
+directory. Run two rounds with separate output directories.
+
+#+begin_src sh
+set -eu
+for round in 1 2; do
+  out=$(mktemp -d)
+  mkdir "$out/base" "$out/candidate"
+  git archive 5db942a | tar xf - -C "$out/base"
+  git ls-files -co --exclude-standard -z | tar --null -T - -cf - |
+    tar xf - -C "$out/candidate"
+  for build in base candidate; do
+    (cd "$out/$build"
+     make package
+     tar xf "$(find dist -name '*.tar')" -C dist
+     emacs -Q --batch -L dist/wasm-runtime-*/ -f batch-byte-compile dist/wasm-runtime-*/wasm-runtime.el)
+  done
+  for build in base candidate candidate base; do
+    (cd "$out/$build"
+     for i in 1 2 3 4 5; do
+       emacs -Q --batch -L dist/wasm-runtime-*/ -l ../candidate/docs/perf/package-load.el
+     done
+     emacs -Q --batch -L dist/wasm-runtime-*/ -l ../candidate/docs/perf/package-load.el \
+       -l docs/perf/bench.el | tail -n 7 >> "$out/$build.common"
+    ) >> "$out/$build.load"
+  done
+  echo "$out"
+done
+#+end_src
+
+* Isolated digest check
+
+From the last round's candidate directory, repeat the check on the
+same unpacked library. The ten samples in milliseconds were
+88.992, 84.379, 78.903, 78.878, 80.659, 93.457, 82.708, 96.149, 80.451, 81.496.
+
+#+begin_src sh
+cd "$out/candidate"
+emacs -Q --batch -L dist/wasm-runtime-*/ -l wasm-runtime --eval '
+(let ((digest (wasm--manifest-checksum))
+      (file (expand-file-name "wasm-runtime-native.dylib" wasm--module-directory)))
+  (dotimes (_ 10)
+    (garbage-collect)
+    (let ((start (float-time)))
+      (wasm--verify-native file digest)
+      (princ (format "%.3f\n" (* 1e3 (- (float-time) start)))))))'
+#+end_src

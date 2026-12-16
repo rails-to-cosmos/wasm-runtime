@@ -1,10 +1,12 @@
 /* Wasmtime backend for wasm-runtime.el. */
 
 #define _POSIX_C_SOURCE 200809L
+#ifdef _WIN32
+struct emacs_runtime;
+__declspec(dllexport) int emacs_module_init(struct emacs_runtime*);
+#endif
 #include <emacs-module.h>
-#include <errno.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,12 +15,25 @@
 #include <time.h>
 #include <wasmtime.h>
 
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#define WASM_MODULE_EXPORT __declspec(dllexport)
+#else
+#include <errno.h>
+#include <pthread.h>
+#define WASM_MODULE_EXPORT
+#endif
+
 #if WASMTIME_VERSION_MAJOR != 51 || WASMTIME_VERSION_MINOR != 0 || \
     WASMTIME_VERSION_PATCH != 0
 #error "Build wasm-runtime against the Wasmtime 51.0.0 C API"
 #endif
 
-int plugin_is_GPL_compatible;
+WASM_MODULE_EXPORT int plugin_is_GPL_compatible;
 
 enum { BYTE_LIMIT = 16 * 1024 * 1024, FUEL_LIMIT = 10000000 };
 
@@ -29,9 +44,15 @@ typedef struct {
 
 /* The worker touches only timer state and the engine's thread-safe epoch. */
 typedef struct {
+#ifdef _WIN32
+  CRITICAL_SECTION lock;
+  CONDITION_VARIABLE wake;
+  HANDLE thread;
+#else
   pthread_mutex_t lock;
   pthread_cond_t wake;
   pthread_t thread;
+#endif
   bool started;
   bool stopping;
   bool armed;
@@ -121,9 +142,19 @@ static void CaptureFailure(Failure* problem, wasmtime_error_t* error,
 }
 
 static struct timespec MonotonicNow(void) {
+#ifdef _WIN32
+  LARGE_INTEGER count, frequency;
+  QueryPerformanceCounter(&count);
+  QueryPerformanceFrequency(&frequency);
+  return (struct timespec){
+      .tv_sec = (time_t)(count.QuadPart / frequency.QuadPart),
+      .tv_nsec = (long)((double)(count.QuadPart % frequency.QuadPart) /
+                        (double)frequency.QuadPart * 1000000000.0)};
+#else
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
   return now;
+#endif
 }
 
 static struct timespec MakeDeadline(double timeout) {
@@ -144,41 +175,100 @@ static bool Expired(struct timespec until) {
          (now.tv_sec == until.tv_sec && now.tv_nsec >= until.tv_nsec);
 }
 
-static int WaitUntil(Watchdog* timer) {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
+static struct timespec Remaining(struct timespec until) {
   struct timespec now = MonotonicNow();
-  struct timespec remaining = {
-      .tv_sec = timer->deadline.tv_sec - now.tv_sec,
-      .tv_nsec = timer->deadline.tv_nsec - now.tv_nsec};
+  struct timespec remaining = {.tv_sec = until.tv_sec - now.tv_sec,
+                               .tv_nsec = until.tv_nsec - now.tv_nsec};
   if (remaining.tv_nsec < 0) {
     remaining.tv_sec--;
     remaining.tv_nsec += 1000000000L;
   }
-  if (remaining.tv_sec < 0) return ETIMEDOUT;
-  return pthread_cond_timedwait_relative_np(&timer->wake, &timer->lock,
-                                            &remaining);
+  return remaining;
+}
+#endif
+
+static void LockWatchdog(Watchdog* timer) {
+#ifdef _WIN32
+  EnterCriticalSection(&timer->lock);
 #else
-  return pthread_cond_timedwait(&timer->wake, &timer->lock, &timer->deadline);
+  pthread_mutex_lock(&timer->lock);
 #endif
 }
 
+static void UnlockWatchdog(Watchdog* timer) {
+#ifdef _WIN32
+  LeaveCriticalSection(&timer->lock);
+#else
+  pthread_mutex_unlock(&timer->lock);
+#endif
+}
+
+static void WakeWatchdog(Watchdog* timer) {
+#ifdef _WIN32
+  WakeConditionVariable(&timer->wake);
+#else
+  pthread_cond_signal(&timer->wake);
+#endif
+}
+
+static bool WaitUntil(Watchdog* timer) {
+#ifdef _WIN32
+  DWORD wait = INFINITE;
+  if (timer->armed) {
+    struct timespec remaining = Remaining(timer->deadline);
+    if (remaining.tv_sec < 0) return true;
+    uint64_t millis = (uint64_t)remaining.tv_sec * 1000 +
+                      (uint64_t)(remaining.tv_nsec + 999999) / 1000000;
+    wait = millis >= INFINITE ? INFINITE - 1 : (DWORD)millis;
+  }
+  return !SleepConditionVariableCS(&timer->wake, &timer->lock, wait) &&
+         GetLastError() == ERROR_TIMEOUT;
+#else
+  if (!timer->armed) {
+    pthread_cond_wait(&timer->wake, &timer->lock);
+    return false;
+  }
+#ifdef __APPLE__
+  struct timespec remaining = Remaining(timer->deadline);
+  return remaining.tv_sec < 0 ||
+         pthread_cond_timedwait_relative_np(&timer->wake, &timer->lock,
+                                            &remaining) == ETIMEDOUT;
+#else
+  return pthread_cond_timedwait(&timer->wake, &timer->lock, &timer->deadline) ==
+         ETIMEDOUT;
+#endif
+#endif
+}
+
+#ifdef _WIN32
+static DWORD WINAPI WatchDeadline(void* data) {
+#else
 static void* WatchDeadline(void* data) {
+#endif
   Watchdog* timer = data;
-  pthread_mutex_lock(&timer->lock);
+  LockWatchdog(timer);
   while (!timer->stopping) {
-    if (!timer->armed) {
-      pthread_cond_wait(&timer->wake, &timer->lock);
-    } else if (WaitUntil(timer) == ETIMEDOUT && timer->armed &&
-               Expired(timer->deadline)) {
+    if (WaitUntil(timer) && timer->armed && Expired(timer->deadline)) {
       timer->armed = false;
       wasmtime_engine_increment_epoch(timer->engine);
     }
   }
-  pthread_mutex_unlock(&timer->lock);
-  return NULL;
+  UnlockWatchdog(timer);
+  return 0;
 }
 
 static bool StartWatchdog(Watchdog* timer, wasm_engine_t* engine) {
+  timer->engine = engine;
+#ifdef _WIN32
+  if (!InitializeCriticalSectionEx(&timer->lock, 0, 0)) return false;
+  InitializeConditionVariable(&timer->wake);
+  timer->thread = CreateThread(NULL, 0, WatchDeadline, timer, 0, NULL);
+  if (!timer->thread) {
+    DeleteCriticalSection(&timer->lock);
+    return false;
+  }
+#else
   pthread_condattr_t attributes;
   if (pthread_condattr_init(&attributes) != 0) return false;
 #ifndef __APPLE__
@@ -194,25 +284,31 @@ static bool StartWatchdog(Watchdog* timer, wasm_engine_t* engine) {
     pthread_cond_destroy(&timer->wake);
     return false;
   }
-  timer->engine = engine;
   if (pthread_create(&timer->thread, NULL, WatchDeadline, timer) != 0) {
     pthread_mutex_destroy(&timer->lock);
     pthread_cond_destroy(&timer->wake);
     return false;
   }
+#endif
   timer->started = true;
   return true;
 }
 
 static void StopWatchdog(Watchdog* timer) {
   if (!timer->started) return;
-  pthread_mutex_lock(&timer->lock);
+  LockWatchdog(timer);
   timer->stopping = true;
-  pthread_cond_signal(&timer->wake);
-  pthread_mutex_unlock(&timer->lock);
+  WakeWatchdog(timer);
+  UnlockWatchdog(timer);
+#ifdef _WIN32
+  WaitForSingleObject(timer->thread, INFINITE);
+  CloseHandle(timer->thread);
+  DeleteCriticalSection(&timer->lock);
+#else
   pthread_join(timer->thread, NULL);
   pthread_cond_destroy(&timer->wake);
   pthread_mutex_destroy(&timer->lock);
+#endif
   timer->started = false;
 }
 
@@ -230,22 +326,22 @@ static bool BeginExecution(Store* owner, struct timespec until,
     return false;
   }
   Watchdog* timer = &owner->timer;
-  pthread_mutex_lock(&timer->lock);
+  LockWatchdog(timer);
   wasmtime_context_set_epoch_deadline(owner->context, 1);
   timer->deadline = until;
   timer->armed = true;
-  pthread_cond_signal(&timer->wake);
-  pthread_mutex_unlock(&timer->lock);
+  WakeWatchdog(timer);
+  UnlockWatchdog(timer);
   return true;
 }
 
 static bool EndExecution(Store* owner, struct timespec until, bool success,
                          Failure* problem) {
   Watchdog* timer = &owner->timer;
-  pthread_mutex_lock(&timer->lock);
+  LockWatchdog(timer);
   timer->armed = false;
-  pthread_cond_signal(&timer->wake);
-  pthread_mutex_unlock(&timer->lock);
+  WakeWatchdog(timer);
+  UnlockWatchdog(timer);
   if (Expired(until)) {
     *problem =
         (Failure){.text = "WebAssembly deadline expired", .timeout = true};
@@ -319,8 +415,26 @@ static char* CopyUtf8(emacs_env* env, emacs_value text, ptrdiff_t* size) {
   return result;
 }
 
+static FILE* OpenModule(const char* path) {
+#ifdef _WIN32
+  int length =
+      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+  if (length <= 0) return NULL;
+  wchar_t* wide = calloc((size_t)length, sizeof(*wide));
+  if (!wide) return NULL;
+  FILE* result = NULL;
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
+                          length))
+    result = _wfopen(wide, L"rb");
+  free(wide);
+  return result;
+#else
+  return fopen(path, "rb");
+#endif
+}
+
 static uint8_t* ReadModule(const char* path, size_t* size) {
-  FILE* file = fopen(path, "rb");
+  FILE* file = OpenModule(path);
   if (!file) return NULL;
   uint8_t* bytes = NULL;
   if (fseek(file, 0, SEEK_END) == 0) {
@@ -1026,6 +1140,14 @@ static emacs_value CountCores(emacs_env* env, ptrdiff_t nargs,
   return env->make_integer(env, live_cores);
 }
 
+static emacs_value ModuleAbi(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
+                             void* data) {
+  (void)nargs;
+  (void)args;
+  (void)data;
+  return env->make_integer(env, 1);
+}
+
 static void Bind(emacs_env* env, const char* name, ptrdiff_t min, ptrdiff_t max,
                  emacs_value (*function)(emacs_env*, ptrdiff_t, emacs_value*,
                                          void*)) {
@@ -1036,8 +1158,9 @@ static void Bind(emacs_env* env, const char* name, ptrdiff_t min, ptrdiff_t max,
   env->funcall(env, env->intern(env, "fset"), 2, args);
 }
 
-int emacs_module_init(struct emacs_runtime* runtime) {
+WASM_MODULE_EXPORT int emacs_module_init(struct emacs_runtime* runtime) {
   emacs_env* env = runtime->get_environment(runtime);
+  Bind(env, "wasm--native-abi", 0, 0, ModuleAbi);
   Bind(env, "wasm--native-load", 4, 4, LoadCore);
   Bind(env, "wasm--native-call", 4, emacs_variadic_function, CallCore);
   Bind(env, "wasm--native-unload", 1, 1, UnloadCore);

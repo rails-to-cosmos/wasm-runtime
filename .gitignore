@@ -3,3 +3,4 @@
 /wasmtime/
 /wasm-runtime-native.dylib
 /wasm-runtime-native.so
+/wasm-runtime-native.dll

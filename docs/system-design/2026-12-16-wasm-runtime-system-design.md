@@ -7,6 +7,21 @@ Wasmtime statically and runs synchronously inside Emacs without a
 helper process. Each Lisp handle holds an Emacs user pointer to an
 instance. Unlinked instances get their own store, engine and watchdog.
 
+## Loading and upgrading the native module
+
+The package builder keeps the archive's standard Emacs name and places
+it in an OS and CPU directory. It records source file digests and the
+compiled module's digest in the package and writes an archive checksum
+alongside the tarball.
+
+On the first runtime call, Emacs checks the installed package's platform
+and module digest before loading the library. It then checks the
+module's ABI and remembers the loaded directory and ABI for the rest
+of the session. A Lisp wrapper from another package directory or ABI
+requires a restart, since existing native handles refer to the module
+that created them. Source checkouts can load locally built modules using
+the same ABI check.
+
 ## Loading and sharing memory
 
 `wasm-load` reads and compiles a local binary. Explicit traps keep
@@ -40,7 +55,9 @@ Closing one handle leaves the other instances and their memory usable.
 3. The native module sets fuel and the relative epoch deadline, then
    arms the store's watchdog. The watchdog uses a monotonic clock,
    advances only its engine's epoch and never calls Emacs. Completion
-   disarms it. Results are returned in declared order.
+   disarms it. Windows uses a native condition variable and performance
+   counter for this watchdog and opens guest paths as UTF-16. Results
+   are returned in declared order.
 4. For a leading unibyte buffer, the module checks the store's memory
    limit and the allocator signatures before invoking the allocator.
    It copies the bytes within the validated allocation and passes

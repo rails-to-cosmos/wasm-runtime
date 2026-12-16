@@ -18,7 +18,24 @@ Version targets neither commit nor publish.
    | =make rev=   | Increment REV on the same date, otherwise reset it to zero |
 
 3. Run the [[file:../CODESTYLE.org::*Before review][checks]] on the target platform. Resolve failures before packaging.
-4. Run [[file:../README.org::*Build and install][make package]]. Keep outputs separate by OS and CPU because
-   filenames encode only name and version.
-5. Install with =package-install-file= in a clean Emacs profile.
-   Run the [[file:../README.org::*Count a byte][byte counter]] on the target platform before distribution.
+4. Run [[file:../README.org::*Build and install][make dist]] on the target platform. It builds the package and
+   verifies installation and a call in a clean Emacs profile.
+   Before distribution, run the [[file:../README.org::*Count a byte][byte counter]] on the target platform.
+   The tarball and its =.sha256= sidecar go under
+   =dist/packages/<os>-<cpu>/=. The tarball name contains the package
+   version and stays compatible with =package-install-file=.
+
+Use =sha256sum -c= or ~shasum -a 256 -c~ with the sidecar from its own
+directory to verify the downloaded tarball. Extract
+=wasm-runtime-sources.sha256= from the tarball and run the same check
+from the build checkout to verify the recorded project source files.
+The installed package checks the platform and module checksum in
+=wasm-runtime-native.manifest= before loading its native module.
+
+* Windows check
+
+The [[file:../.github/workflows/windows.yml][Windows workflow]] runs on pushes to =ci/windows-native= and supports
+manual dispatch once present on the default branch. The standard
+=windows-2022= runner installs Emacs and GCC in MSYS2 UCRT64, verifies
+the MinGW SDK archive against its pinned SHA-256 digest and runs
+=make check check-package=. It does not publish artifacts.
