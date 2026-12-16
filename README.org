@@ -12,9 +12,10 @@ Use Emacs 29.1 or later with module support, a C compiler and the
 fails, set =EMACS_INCLUDE_DIR= to the directory containing =emacs-module.h=.
 On Windows, build from an MSYS2 UCRT64 shell with the MinGW C API archive.
 
-For the rails-to-cosmos ELPA source package, run =make native= in the
-installed package directory after each install or upgrade. Set
-=WASMTIME_DIR= as above. Restart Emacs if the old module was loaded.
+To install from [[https://github.com/rails-to-cosmos/elpa][rails-to-cosmos ELPA]], follow the [[https://github.com/rails-to-cosmos/elpa#install][archive setup instructions]]
+and run =M-x package-install RET wasm-runtime RET=. After each install
+or upgrade, run =make native= in the installed package directory with
+=WASMTIME_DIR= set as above. Restart Emacs if the old module was loaded.
 
 For a full source checkout, run the following commands.
 
