@@ -6,3 +6,5 @@
 - [[file:releases.org][Versioning and releases]]
 - [[file:../CHANGELOG.org][Changelog]]
 - [[file:../test/README.org][Test fixtures]]
+- [[file:perf/index.org][Performance reports]]
+- [[file:../CODESTYLE.org][Code style]]

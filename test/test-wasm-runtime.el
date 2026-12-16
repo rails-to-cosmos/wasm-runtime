@@ -1,13 +1,12 @@
 ;;; test-wasm-runtime.el --- Integration tests for wasm-runtime -*- lexical-binding: t; -*-
 
-(require 'cl-lib)
-(require 'ert)
-(require 'json)
-(require 'wasm-runtime)
+(require 'wasm-test-spec
+         (expand-file-name "compatibility"
+                           (file-name-directory
+                            (or (bound-and-true-p byte-compile-current-file)
+                                load-file-name buffer-file-name))))
 
-(defconst wasm-test--file
-  (expand-file-name "core.wasm" (file-name-directory (or load-file-name buffer-file-name)))
-  "Test binary compiled from core.wat.")
+(defconst wasm-test--file (wasm-test--path "core.wasm"))
 
 (ert-deftest wasm-test-state-and-lifetime ()
   (let ((core (wasm-load wasm-test--file)))
@@ -75,88 +74,91 @@
     (should (= -1 (wasm-call core "size")))
     (should (= ?a (wasm-call core "byte" 0 1 0)))))
 
-(ert-deftest wasm-test-invalid-module ()
-  (let ((file (make-temp-file "invalid" nil ".wasm"))
-        (before (process-list))
-        (header (unibyte-string 0 97 115 109 1 0 0 0)))
+(defconst wasm-test--header (unibyte-string 0 97 115 109 1 0 0 0))
+
+(defun wasm-test--reject (binary)
+  "Check that loading BINARY fails without starting a process."
+  (let ((file (make-temp-file "invalid " nil ".wasm"))
+        (coding-system-for-write 'no-conversion)
+        (before (process-list)))
     (unwind-protect
-        (dolist (binary
-                 (list "corrupt"
-                       (unibyte-string 0 97 115 109 2 0 0 0)
-                       (concat header (unibyte-string 1 4 1 96))
-                       ;; (module (import "m" "g" (global i32)))
-                       (concat header (unibyte-string 2 8 1 1 ?m 1 ?g 3 127 0))))
-          (let ((coding-system-for-write 'no-conversion))
-            (with-temp-file file (insert binary)))
-          (should-error (wasm-load file) :type 'wasm-runtime-error)
+        (progn
+          (with-temp-file file (insert binary))
+          (should-error (wasm-load file) :type 'wasm-runtime-error :exclude-subtypes t)
           (dolist (process (process-list))
             (when (process-live-p process)
               (should (memq process before)))))
       (delete-file file))))
 
-(defun wasm-test--signed (value)
-  "Interpret a WABT integer VALUE as a signed Lisp integer."
-  (let* ((bits (pcase (alist-get 'type value)
-                 ("i32" 32)
-                 ("i64" 64)
-                 (_ (ert-fail value))))
-         (n (string-to-number (alist-get 'value value))))
-    (if (>= n (ash 1 (1- bits))) (- n (ash 1 bits)) n)))
+(ert-deftest wasm-test-invalid-module ()
+  (wasm-test--reject "corrupt")
+  (wasm-test--reject (unibyte-string 0 97 115 109 2 0 0 0))
+  (wasm-test--reject (concat wasm-test--header (unibyte-string 1 4 1 96)))
+  ;; (module (import "m" "g" (global i32)))
+  (wasm-test--reject (concat wasm-test--header (unibyte-string 2 8 1 1 ?m 1 ?g 3 127 0))))
 
-(defun wasm-test--spec (suite expected-returns expected-invalid)
-  "Run SUITE and check its command counts."
-  (let* ((dir (expand-file-name "spec/" (file-name-directory wasm-test--file)))
-         (commands
-          (with-temp-buffer
-            (insert-file-contents (expand-file-name (concat suite ".json") dir))
-            (alist-get 'commands (json-parse-buffer :object-type 'alist
-                                                    :array-type 'list))))
-         (module (pop commands))
-         (returns 0) (traps 0) (invalid 0) (malformed 0))
-    (should (equal "module" (alist-get 'type module)))
-    (with-wasm-core (core (expand-file-name (alist-get 'filename module) dir))
-      (dolist (command commands)
-        (ert-info ((format "%s.wast line %d" suite (alist-get 'line command)))
-          (pcase (alist-get 'type command)
-            ("assert_invalid" (cl-incf invalid))
-            ("assert_malformed" (cl-incf malformed))
-            ((or "assert_return" "assert_trap")
-             (let* ((action (alist-get 'action command))
-                    (name (alist-get 'field action))
-                    (args (mapcar #'wasm-test--signed (alist-get 'args action)))
-                    (expected (alist-get 'expected command)))
-               (should (equal "invoke" (alist-get 'type action)))
-               (if (equal "assert_trap" (alist-get 'type command))
-                   (progn
-                     (should-error (apply #'wasm-call core name args)
-                                   :type 'wasm-runtime-error :exclude-subtypes t)
-                     (cl-incf traps))
-                 (should (= 1 (length expected)))
-                 (should (= (wasm-test--signed (car expected))
-                            (apply #'wasm-call core name args)))
-                 (cl-incf returns))))
-            (_ (ert-fail command))))))
-    (should (= returns expected-returns))
-    (should (= traps 10))
-    (should (= invalid expected-invalid))
-    (should (= malformed 2))))
+(ert-deftest wasm-test-native-start-trap ()
+  ;; (module (func $start unreachable) (start $start))
+  (wasm-test--reject
+   (concat wasm-test--header (unibyte-string 1 4 1 96 0 0 3 2 1 0 8 1 0 10 5 1 3 0 0 11))))
 
 (ert-deftest wasm-test-spec-i32 ()
-  (wasm-test--spec "i32" 364 83))
+  (wasm-test--probe "i32"))
 
 (ert-deftest wasm-test-spec-i64 ()
-  (wasm-test--spec "i64" 374 29))
+  (wasm-test--probe "i64"))
 
 (ert-deftest wasm-test-pywasm-fibonacci ()
-  (with-wasm-core (core (expand-file-name "pywasm/fibonacci.wasm"
-                                          (file-name-directory wasm-test--file)))
+  (with-wasm-core (core (wasm-test--path "pywasm/fibonacci.wasm"))
     (should (= 55 (wasm-call core "fibonacci" 10)))))
 
 (ert-deftest wasm-test-function-label ()
-  (with-wasm-core (core (expand-file-name "branch.wasm"
-                                          (file-name-directory wasm-test--file)))
+  (with-wasm-core (core (wasm-test--path "branch.wasm"))
     (should (= 42 (wasm-call core "go")))
     (should (= 42 (wasm-call core "maybe" 1)))
     (should (= 7 (wasm-call core "maybe" 0)))))
+
+(declare-function wasm--native-live-cores "wasm-runtime-native" ())
+
+(defun wasm-test--abandon (baseline)
+  "Leave an unclosed instance for collection."
+  (let ((temporary (wasm-load wasm-test--file)))
+    (unless (and (= (wasm--native-live-cores) (1+ baseline))
+                 (= (wasm-call temporary "get") 0))
+      (error "Expected a new live instance"))))
+
+(ert-deftest wasm-test-native-lifetime ()
+  (with-wasm-core (retained wasm-test--file)
+    (garbage-collect)
+    (let ((baseline (wasm--native-live-cores)))
+      (should (> baseline 0))
+      (let ((other (wasm-load wasm-test--file)))
+        (should (= (1+ baseline) (wasm--native-live-cores)))
+        (wasm-unload other)
+        (wasm-unload other)
+        (should (= baseline (wasm--native-live-cores))))
+      (wasm-test--abandon baseline)
+      (garbage-collect)
+      (should (= baseline (wasm--native-live-cores)))
+      (should (= 0 (wasm-call retained "get"))))))
+
+(ert-deftest wasm-test-native-buffer ()
+  (with-wasm-core (core (wasm-test--path "native.wasm"))
+    (let ((bytes (apply #'unibyte-string (number-sequence 0 255))))
+      ;; Latin-1 text must be rejected even when every character fits a byte.
+      (should-error (wasm-call core "read" "é" 0) :type 'wasm-runtime-error)
+      (dotimes (index 256)
+        (should (= index (wasm-call core "read" bytes index))))
+      (should-error (wasm-call core "read" (unibyte-string 0 1 2) 1)
+                    :type 'wasm-runtime-error :exclude-subtypes t)
+      (should (= -1 (wasm-call core "size")))
+      (should-error (wasm-call core "bad-type" bytes) :type 'wasm-runtime-error)
+      (should (= 255 (wasm-call core "read" bytes 255)))
+      (should (= 17 (wasm-call core "λ"))))))
+
+(ert-deftest wasm-test-native-vector-result ()
+  (with-wasm-core (core (wasm-test--path "vector.wasm"))
+    (should-error (wasm-call core "vector") :type 'wasm-runtime-error
+                  :exclude-subtypes t)))
 
 ;;; test-wasm-runtime.el ends here

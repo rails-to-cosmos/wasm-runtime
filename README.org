@@ -1,9 +1,29 @@
 #+title: wasm-runtime
 
-Run trusted WebAssembly modules in pure Emacs Lisp on Emacs 29.1 or later.
-Add =wasm-runtime.el= to =load-path=.
+Run trusted WebAssembly modules in Wasmtime, inside Emacs.
 
-[[file:docs/index.org][Documentation]] · [[file:docs/roadmap.org][Roadmap]] · [[file:CHANGELOG.org][Changelog]] · [[file:docs/releases.org][Releases]]
+[[file:docs/index.org][Documentation]] · [[file:docs/roadmap.org][Roadmap]] · [[file:CHANGELOG.org][Changelog]] · [[file:docs/releases.org][Releases]] · [[file:CODESTYLE.org][Code style]]
+
+* Build and install
+
+Use Emacs 29.1 or later with module support, a C compiler and the
+[[https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.0][Wasmtime 51.0.0 C API]] for your OS and CPU. Extract the archive into
+=wasmtime/= or set =WASMTIME_DIR= to its root. If header discovery
+fails, set =EMACS_INCLUDE_DIR= to the directory containing =emacs-module.h=.
+
+#+begin_src sh
+make native
+make check
+make package
+#+end_src
+
+=make native= links Wasmtime statically. To run from source, add the
+checkout to =load-path=. Keep =wasm-runtime.el= beside the native module.
+=make check= and =make test= compile the code and run [[file:test/README.org][ERT]].
+
+=make package= bundles the Lisp interface, native module, metadata and
+Wasmtime license in =dist/packages/=. Set =PACKAGE_OUTPUT= to override
+the directory. Use =package-install-file= on the same OS and CPU architecture.
 
 * Call an export
 
@@ -13,21 +33,20 @@ Add =wasm-runtime.el= to =load-path=.
   (wasm-call core "add" 20 22))
 #+end_src
 
-Each instance preserves its globals and memory across calls.
-=with-wasm-core= unloads it on every exit. For longer lifetimes, call
-=wasm-load= and =wasm-unload= directly. Repeated unloads are safe.
+Each instance retains its globals and memory. =with-wasm-core= unloads
+it on every exit. For manual ownership, pair =wasm-load= with
+=wasm-unload=. Repeated unloads are safe.
 
-Functions accept signed =i32= or =i64= integers and return one signed
-integer or =nil= for a void result.
+Pass signed =i32= or =i64= integers. An export must return one signed
+integer or void. Void maps to =nil=.
 
 * Pass bytes
 
 Pass a unibyte string first. Encode text with =encode-coding-string=.
-The guest must export 32-bit =memory=, ~og_alloc(i32) -> i32~ and
-~og_free(i32, i32) -> void~. The interpreter copies the bytes and passes
-the pointer and length as two leading =i32= arguments. After allocation,
-it calls =og_free= on return or trap. A timeout discards the instance
-without further guest calls.
+The guest must export unshared 32-bit =memory=, ~og_alloc(i32) -> i32~
+and ~og_free(i32, i32) -> void~. The module copies the bytes and passes
+the pointer and length as leading =i32= arguments. After allocation,
+it calls =og_free= on return or ordinary trap. A timeout ends guest execution.
 
 * Count a byte
 
@@ -66,30 +85,14 @@ One 64 KiB page holds one allocation at a time.
 ;; => 2
 #+end_src
 
-* Supported subset
+* Module constraints and errors
 
-Use valid version 1 core binaries without imports. The interpreter checks
-structure and bounds but does not implement full WebAssembly validation.
-
-- Integer constants, comparisons, arithmetic, shifts, rotations, bit
-  counts, sign extension and width conversions.
-- Direct calls, locals, globals, =drop=, =select=, =return=, =br= and
-  =br_if=. Blocks, loops and conditionals require empty signatures.
-- One fixed, unshared 32-bit memory, active data segments, =memory.size=,
-  =i32.load=, =i32.load8_u=, =i32.store= and =i32.store8=.
-- One unused =funcref= table. Modules may export functions, globals and
-  memory. Lisp can call only functions.
-
-Unsupported features include floating point, indirect calls and memory
-growth. The interpreter rejects unsupported sections and instructions.
-
-* Limits and errors
-
-- Binary and linear memory each have a 16 MiB limit (256 memory pages).
-- Execution permits 64 nested function and block frames combined.
-- Each load or call has a 10 million step budget and a five-second
-  default deadline set by =wasm-runtime-timeout=.
-- Traps signal =wasm-runtime-error= and preserve the current state.
-  Exhausting either budget signals =wasm-runtime-timeout= and unloads the core.
-
-Run =make check= to compile and run the [[file:test/README.org][fixture tests]].
+- Load a local, import-free core binary up to 16 MiB. Wasmtime validates
+  it and runs any start function. Each store permits one memory up to 16 MiB.
+- Each load or call has 10 million fuel units and a deadline of
+  =wasm-runtime-timeout= seconds (default 5). The watchdog covers guest
+  execution, including start. Synchronous compilation checks the deadline
+  on return.
+- Ordinary traps signal =wasm-runtime-error= and retain state changes.
+  Fuel or deadline exhaustion signals =wasm-runtime-timeout= and
+  discards the instance.

@@ -2,25 +2,68 @@
 
 ERT reads the checked-in binaries and JSON. Regeneration is optional.
 
-* Integer suites
+* Native regression tests
+
+Run =make test= from the repository root. The 12 original tests cover
+738 integer results and 20 traps. Four native tests cover instance
+ownership, explicit unload, garbage collection, start and cleanup traps,
+memory growth, all 256 bytes, multibyte rejection, Unicode exports and
+unsupported SIMD results.
+
+* Optional compatibility report
 
 [[https://github.com/mohanson/pywasm/blob/f27a5fced9af1d663615a73b9f9b8c5b9fb99b9a/script/build_spec.py][pywasm]] pins [[https://github.com/WebAssembly/spec/tree/fffc6e12f/test/core][WebAssembly tests fffc6e12f]] ([[file:spec/LICENSE][Apache 2.0]]).
-The [[https://github.com/mohanson/pywasm/blob/f27a5fced9af1d663615a73b9f9b8c5b9fb99b9a/test/spec.py][upstream runner]] and ERT check 364 i32 returns, 374 i64 returns and
-10 traps per suite. Both skip 112 =assert_invalid= and four
-=assert_malformed= cases. JSON retains their source lines. The invalid
-modules and malformed text files are omitted.
+The [[file:compatibility.el][compatibility runner]] checks the two integer suites and probes 19 more
+control flow and memory suites. Those extra suites contain 5,502 returns,
+219 traps, two stack exhaustion checks, 32 actions, 106 module loads and
+two registrations. On macOS arm64 with Emacs 31.2 the combined report
+records 6,454 passes, 169 failures and 928 excluded commands.
 
-To regenerate, run WABT 1.0.42 in the pinned checkout's =test/core/=.
+Set =runtime_dir= to the directory containing both =wasm-runtime.el=
+and the native module. From the repository root, run the probe with
+its five-second limit per load or call.
 
 #+begin_src sh
-wast2json i32.wast
-wast2json i64.wast
+emacs -Q --batch -L "$runtime_dir" \
+  -l test/compatibility.el --eval '(wasm-test-report "/tmp/wasm-coverage.tsv")'
 #+end_src
 
-Copy both JSON files and both =.0.wasm= modules unchanged into =spec/=.
+The runner writes each command in source order with suite, line, kind,
+status and detail (=-= for passes). If any executable command fails,
+it exits with an error after writing the report. Failed loads also fail
+dependent actions. The runner compares float bits, references and ordered
+results where supported. See the [[file:../docs/roadmap.org][roadmap]] for known failures.
+
+Like the [[https://github.com/mohanson/pywasm/blob/f27a5fced9af1d663615a73b9f9b8c5b9fb99b9a/test/spec.py][upstream runner]], the report marks 844 =assert_invalid= and 84
+=assert_malformed= commands as =EXCLUDED=. These test validation and text
+parsing. JSON retains every command. Only the excluded cases' separate
+binary and text fixtures are omitted.
+
+** Regenerate the fixtures
+
+Run WABT 1.0.42 in the pinned checkout's =test/core/= directory.
+
+#+begin_src sh
+for suite in i32 i64 block br br_if br_table call if load loop memory \
+             memory_copy memory_fill memory_grow memory_init memory_redundancy \
+             memory_size memory_trap return select store
+do
+  wast2json "$suite.wast"
+done
+#+end_src
+
+Copy the generated JSON files and every binary referenced by a =module=
+command unchanged into =test/spec/=. The suite table in
+[[file:compatibility.el][the compatibility runner]] checks counts for each command kind.
 
 * Other fixtures
 
 - Copy [[https://github.com/mohanson/pywasm/blob/f27a5fced9af1d663615a73b9f9b8c5b9fb99b9a/example/fibonacci/bin/fibonacci.wasm][pywasm's compiled example]] unchanged to [[file:pywasm/fibonacci.wasm][pywasm/fibonacci.wasm]] ([[file:pywasm/LICENSE][MIT]]).
 - Compile [[file:core.wat][core.wat]] to [[file:core.wasm][core.wasm]] with Wasmtime 51.0.0's =wat2wasm= for memory and control flow tests.
-- Build [[file:branch.wasm][branch.wasm]] from [[file:branch.wat][branch.wat]] with WABT 1.0.42 in this directory using ~wat2wasm branch.wat -o branch.wasm~.
+- In =test/=, use WABT 1.0.42 for the branch, memory and SIMD fixtures.
+
+#+begin_src sh
+for name in branch native vector; do
+  wat2wasm "$name.wat" -o "$name.wasm"
+done
+#+end_src

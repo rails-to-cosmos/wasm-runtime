@@ -1,14 +1,13 @@
 #+title: Versioning and releases
 
-The =Version= header in [[file:../wasm-runtime.el][wasm-runtime.el]] defines
-=MAJOR.MINOR.PATCH.BUILD.YYYYMMDD.REV=. The [[file:../packages.json][package manifest]]
-selects the files for the ELPA archive.
+When published contents change, bump =MAJOR.MINOR.PATCH.BUILD.YYYYMMDD.REV=.
+The [[file:../wasm-runtime.el][Version header]] must match the latest release heading.
+Version targets neither commit nor publish.
 
-1. Record each user-visible change under [[file:../CHANGELOG.org::*Unreleased][Unreleased]] in Added, Changed,
+1. Record user-visible changes under [[file:../CHANGELOG.org::*Unreleased][Unreleased]] as Added, Changed,
    Fixed or Removed. Omit internal refactors.
-2. Run one target from the repository root. Each target stamps the local
-   date, moves pending entries under the new version and opens a fresh
-   =Unreleased= section. The previous heading must match the package header.
+2. Run one target from the repository root. It stamps the local date,
+   assigns pending entries to the release and reopens =Unreleased=.
 
    | Target       | Effect                                          |
    |--------------+-------------------------------------------------|
@@ -18,11 +17,8 @@ selects the files for the ELPA archive.
    | =make build= | Increment BUILD and reset REV |
    | =make rev=   | Increment REV on the same date, otherwise reset it to zero |
 
-3. Run =make check= for strict byte compilation and ERT.
-4. Run =make package= from a clean checkout. Use ~make package DEV=1~ for
-   local changes. The default builder is =../elpa/package.mk=. Override
-   =ELPA_TOOLS= to select another ELPA checkout. Find the tarball in
-   =dist/packages/=.
-
-Bump the version whenever published package contents change. These
-targets neither commit nor publish.
+3. Run the [[file:../CODESTYLE.org::*Before review][checks]] on the target platform. Resolve failures before packaging.
+4. Run [[file:../README.org::*Build and install][make package]]. Keep outputs separate by OS and CPU because
+   filenames encode only name and version.
+5. Install with =package-install-file= in a clean Emacs profile.
+   Run the [[file:../README.org::*Count a byte][byte counter]] on the target platform before distribution.

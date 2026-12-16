@@ -1,2 +1,5 @@
 /dist/
 *.elc
+/wasmtime/
+/wasm-runtime-native.dylib
+/wasm-runtime-native.so

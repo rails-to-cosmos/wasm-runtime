@@ -1,0 +1,3 @@
+#+title: Performance reports
+
+- [[file:native.org][Wasmtime addon versus the original Emacs Lisp interpreter]]

@@ -1,0 +1,59 @@
+#+title: Wasmtime addon versus the original Emacs Lisp interpreter
+
+The [[file:bench.el][benchmark]] calls the same public functions on the same guest binaries
+in both builds. The baseline is [[https://github.com/rails-to-cosmos/wasm-runtime/tree/6b7e96a][6b7e96a]]. Each run uses a fresh batch Emacs.
+All times include argument and result conversion. The clock excludes
+Emacs startup, package loading and explicit garbage collection between
+workloads.
+
+- Load the i32 fixture, add 19 and 23 and unload, 100 times.
+- Call the same export 5,000 times on one instance.
+- Count byte 255 in the 256-byte sequence 0 through 255, 30 times.
+  Include guest allocation, copying and cleanup in each call.
+
+* Results on 16 December 2026
+
+Median microseconds per operation across 28 trials per build.
+The change column compares elapsed time with the Lisp baseline.
+
+| Workload                 | Lisp     | Native  | Change   |
+|--------------------------+----------+---------+----------|
+| Load, add and unload     |  272.990 | 956.230 | +250.28% |
+| Add on a loaded instance |    2.296 |   1.446 |  -37.04% |
+| Count over 256 bytes     | 2517.816 |   8.782 |  -99.65% |
+
+Reuse instances for repeated calls. Each load creates an engine,
+compiles and instantiates the guest and starts a watchdog. Unloading
+joins the watchdog. Native trial averages ranged from 875 to 4,115 µs.
+Round medians were 932 and 1,053 µs.
+
+Counting ran about 287 times faster. Addition saved less than 1 µs.
+No budget was specified. The measurements exclude peak memory,
+Org Glance replay and other platforms.
+
+* Reproduction
+
+Apple M3 Pro, macOS 27.0.1, Emacs 31.2, Apple Clang 21.0.0,
+static Wasmtime 51.0.0 arm64, default =-O3=. Source SHA-256 prefixes
+were =d13a03f38e11= (C) and =b229d940952f= (Lisp before the version-only edit).
+
+From the native checkout, export =WASMTIME_DIR= as the absolute C API
+path. Each process emits seven rows. The [[file:samples.csv][samples]] identify the build,
+round, run within that build and trial.
+
+#+begin_src sh
+set -eu
+work=$(mktemp -d)
+mkdir "$work/base" "$work/candidate"
+git archive 6b7e96a | tar xf - -C "$work/base"
+git ls-files -co --exclude-standard -z | tar --null -T - -cf - |
+  tar xf - -C "$work/candidate"
+cd "$work"
+(cd candidate && make native && emacs -Q --batch -L . -f batch-byte-compile wasm-runtime.el)
+(cd base && emacs -Q --batch -L . -f batch-byte-compile wasm-runtime.el)
+for round in 1 2; do
+  for build in base candidate candidate base; do
+    (cd "$build" && emacs -Q --batch -L . -l ../candidate/docs/perf/bench.el) >> "$build-$round.csv"
+  done
+done
+#+end_src

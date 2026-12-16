@@ -2,6 +2,17 @@
 
 * Unreleased
 
+* 0.2.0.0.20261216.0
+
+** Changed
+
+- Replaced the Lisp interpreter with Wasmtime 51. The Lisp API and
+  byte-buffer ABI remain unchanged.
+- =make package= builds a platform-specific Emacs tarball from the
+  Wasmtime C API without a sibling ELPA checkout.
+- Fuel and an epoch watchdog bound guest execution. The module disables
+  Wasmtime signal-based traps.
+
 * 0.1.0.0.20261216.0
 
 ** Added

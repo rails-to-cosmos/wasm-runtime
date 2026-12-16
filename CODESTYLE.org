@@ -1,0 +1,30 @@
+#+title: wasm-runtime code style
+
+* Native module
+
+Apply the [[https://google.github.io/styleguide/cppguide.html][Google C++ guide]] where applicable to C. Use the
+[[file:.clang-format][Google clang-format preset]]. Set =CLANG_FORMAT= to override the executable.
+
+Use descriptive names, short functions and narrow scopes. Preserve
+Emacs and Wasmtime signatures. Document ownership, thread boundaries
+and cleanup on failure.
+
+* Emacs Lisp
+
+Follow Emacs naming and indentation conventions. Preserve the =wasm-=
+API and prefix private runtime bindings with =wasm--=. Apply the
+[[https://google.github.io/styleguide/lispguide.html][Google Common Lisp guide]] to comments, docstrings and control flow.
+
+* Tests and build rules
+
+- Test one behavior per ERT case. Share fixture loading and command
+  decoding with the compatibility runner. Report the suite and source
+  line on failure. Preserve [[file:test/README.org][upstream fixtures]] byte for byte.
+- Keep Lisp forms in =.el= files. Declare dependencies and invoke tools
+  in the [[file:Makefile][Makefile]]. Mark targets that share a file or directory name phony.
+
+* Before review
+
+With the [[file:README.org::*Build and install][build dependencies]] installed, run =make check-format= and
+=make check= from the repository root. The formatter checks files
+without modifying them.
