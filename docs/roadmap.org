@@ -7,7 +7,7 @@ when all its checks pass.
 * DONE 1. Run WebAssembly in Emacs through Wasmtime
 
 - [X] Build and load a C dynamic module without a helper process.
-- [X] Preserve =wasm-load=, =wasm-call=, =wasm-unload= and =with-wasm-core=.
+- [X] Provide explicit loading, calls and unloading, plus scoped cleanup.
 - [X] Pass the original 738 integer results, 20 traps and Fibonacci example.
 - [X] Check binary transfers, state isolation, interruption and cleanup.
 - [X] Compare cold loads, warm calls and byte counts in [[file:perf/index.org][performance reports]].

@@ -1,6 +1,6 @@
 ;;; wasm-runtime.el --- Run WebAssembly in Wasmtime -*- lexical-binding: t -*-
 
-;; Version: 0.5.0.0.20261217.0
+;; Version: 0.6.0.0.20261217.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 
@@ -183,28 +183,34 @@ Return nil for void, a value for one result, or a list in result order."
   (wasm--ensure-module)
   (wasm--native-unload core))
 
+(defun wasm--expand-let (operator bindings body)
+  "Expand BINDINGS and BODY using OPERATOR, either `let' or `let*'."
+  (let* ((cores (make-symbol "cores"))
+         (loads (mapcar
+                 (lambda (binding)
+                   (cl-destructuring-bind (var file &optional imports) binding
+                     `(,var (car (push (wasm-load ,file ,imports) ,cores)))))
+                 bindings)))
+    `(let (,cores)
+       (unwind-protect
+           (,operator ,loads ,@body)
+         (mapc #'wasm-unload ,cores)))))
+
 (defmacro wasm-let (bindings &rest body)
   "Load WebAssembly cores according to BINDINGS and return the value of BODY.
 Each binding is (VAR FILE [IMPORTS]).  As in `let', evaluate the
 initializers from left to right before binding any variables.
 Unload all loaded cores in reverse order on exit, even if a load fails."
   (declare (indent 1) (debug ((&rest (symbolp form &optional form)) body)))
-  (let ((cores (make-symbol "cores")))
-    `(let (,cores)
-       (unwind-protect
-           (let ,(mapcar
-                  (lambda (binding)
-                    (cl-destructuring-bind (var file &optional imports) binding
-                      `(,var (car (push (wasm-load ,file ,imports) ,cores)))))
-                  bindings)
-             ,@body)
-         (mapc #'wasm-unload ,cores)))))
+  (wasm--expand-let 'let bindings body))
 
-(defmacro with-wasm-core (binding &rest body)
-  "Load a single BINDING for BODY.  Prefer `wasm-let' for new code."
-  (declare (indent 1) (debug ((symbolp form &optional form) body))
-           (obsolete wasm-let "2026-12-17"))
-  `(wasm-let (,binding) ,@body))
+(defmacro wasm-let* (bindings &rest body)
+  "Load WebAssembly cores sequentially and return the value of BODY.
+Each entry in BINDINGS is (VAR FILE [IMPORTS]).  As in `let*', later
+bindings can refer to earlier ones.  Unload cores in reverse order
+on exit, even if a load fails."
+  (declare (indent 1) (debug ((&rest (symbolp form &optional form)) body)))
+  (wasm--expand-let 'let* bindings body))
 
 (provide 'wasm-runtime)
 ;;; wasm-runtime.el ends here

@@ -17,22 +17,22 @@
                    (wasm-call first "add" 7)
                    (wasm-call second "get"))))))
 
+(ert-deftest wasm-test-let-sequential-cleanup ()
+  (let (saved)
+    (should-error
+     (wasm-let* ((first wasm-test--file)
+                 (_second (progn (setq saved first) (wasm-test--path "missing.wasm"))))
+       (ert-fail "Unexpected body"))
+     :type 'wasm-runtime-error)
+    (should saved)
+    (should-error (wasm-call saved "get") :type 'wasm-runtime-error)))
+
 (ert-deftest wasm-test-let-reassignment ()
   (let ((saved (wasm-let ((left wasm-test--file) (right wasm-test--file))
                  (prog1 (list left right)
                    (setq left right)))))
     (dolist (core saved)
       (should-error (wasm-call core "get") :type 'wasm-runtime-error))))
-
-(ert-deftest wasm-test-let-compatibility ()
-  (wasm-let ((source (wasm-test--path "spec/memory_grow.5.wasm")))
-    (wasm-call source "grow")
-    ;; Expand the legacy call explicitly to avoid an obsolescence warning.
-    (should (= 2 (eval (macroexpand-1
-                        '(with-wasm-core (child file imports)
-                           (wasm-call child "grow")))
-                       `((file . ,(wasm-test--path "spec/memory_grow.6.wasm"))
-                         (imports . (("grown-memory" . ,source)))))))))
 
 (ert-deftest wasm-test-let-partial-load ()
   (let (events)
@@ -198,11 +198,11 @@
           (should (= 5 (wasm-call leaf "size"))))))))
 
 (ert-deftest wasm-test-import-timeout ()
-  (wasm-let ((source wasm-test--file))
-    (wasm-let ((child (wasm-test--path "import.wasm") (list (cons "source" source))))
-      (should-error (wasm-call child "spin") :type 'wasm-runtime-timeout)
-      (should-error (wasm-call child "spin") :type 'wasm-runtime-error :exclude-subtypes t)
-      (should (= 99 (wasm-call source "byte" 0 1 0))))))
+  (wasm-let* ((source wasm-test--file)
+              (child (wasm-test--path "import.wasm") (list (cons "source" source))))
+    (should-error (wasm-call child "spin") :type 'wasm-runtime-timeout)
+    (should-error (wasm-call child "spin") :type 'wasm-runtime-error :exclude-subtypes t)
+    (should (= 99 (wasm-call source "byte" 0 1 0)))))
 
 (ert-deftest wasm-test-pywasm-fibonacci ()
   (wasm-let ((core (wasm-test--path "pywasm/fibonacci.wasm")))

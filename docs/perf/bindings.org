@@ -13,7 +13,7 @@ every workload. No consistent speedup or slowdown emerged.
 | Count over 256 bytes      |   8.818 |              8.996 | +2.02% |
 
 The [[file:bindings.csv][raw samples]] contain 56 trial means per build and workload.
-Each run measures the [[file:bench.el][common operations]] followed by 50 [[file:bindings.el][pairs]] per trial.
+Each run measures the [[file:bench.el][common operations]] followed by 50 [[https://github.com/rails-to-cosmos/wasm-runtime/blob/62f0af9/docs/perf/bindings.el][pairs]] per trial.
 The two handles each call the same i32 guest once. Addition and byte
 count exclude binding time. No budget was specified. These source builds
 exclude package verification, Emacs startup and installation. Memory
@@ -31,7 +31,7 @@ export WASMTIME_DIR="$PWD/wasmtime"
 out=$(mktemp -d)
 mkdir "$out/base" "$out/new"
 git archive 9ede80f | tar xf - -C "$out/base"
-git ls-files -co --exclude-standard -z | tar --null -T - -cf - | tar xf - -C "$out/new"
+git archive 62f0af9 | tar xf - -C "$out/new"
 cd "$out"
 for build in base new; do
   (cd "$build"; make native

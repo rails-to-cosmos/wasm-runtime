@@ -2,6 +2,18 @@
 
 * Unreleased
 
+* 0.6.0.0.20261217.0
+
+** Added
+
+- =wasm-let*= loads cores sequentially so later bindings can import
+  memory from earlier ones.
+
+** Removed
+
+- Removed =with-wasm-core=. Use =(wasm-let ((core file)) ...)= for a
+  single core or add more bindings to the same list.
+
 * 0.5.0.0.20261217.0
 
 ** Added
