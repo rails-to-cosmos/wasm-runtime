@@ -23,7 +23,9 @@ checkout to =load-path=. Keep =wasm-runtime.el= beside the native module.
 
 =make package= bundles the Lisp interface, native module, metadata and
 Wasmtime license in =dist/packages/=. Set =PACKAGE_OUTPUT= to override
-the directory. Use =package-install-file= on the same OS and CPU architecture.
+the output directory. Install the tarball with =package-install-file= on
+the same OS and CPU architecture. Keep the module in the package’s
+=native/= subdirectory.
 
 * Call an export
 

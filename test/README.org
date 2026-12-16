@@ -10,6 +10,10 @@ ownership and garbage collection, interruption, binary transfers, mixed
 results, reference lifetimes, memory limits and shared memory after
 unload or timeout.
 
+Run =make check-package= to install the tarball in a temporary profile
+and call the compiled addition fixture. The test enables =check-parens=
+during autoload generation to reproduce Paredit's syntax check on Emacs 29.
+
 * Compatibility report
 
 [[https://github.com/mohanson/pywasm/blob/f27a5fced9af1d663615a73b9f9b8c5b9fb99b9a/script/build_spec.py][pywasm]] pins [[https://github.com/WebAssembly/spec/tree/fffc6e12f/test/core][WebAssembly tests fffc6e12f]] ([[file:spec/LICENSE][Apache 2.0]]).

@@ -1,7 +1,8 @@
 # How wasm-runtime executes a call
 
-The [Lisp interface](../../wasm-runtime.el) loads the adjacent
-[dynamic module](../../src/wasm-runtime-native.c). The module links
+The [Lisp interface](../../wasm-runtime.el) loads the
+[dynamic module](../../src/wasm-runtime-native.c) from `native/` in
+packages or beside the Lisp file in source checkouts. The module links
 Wasmtime statically and runs synchronously inside Emacs without a
 helper process. Each Lisp handle holds an Emacs user pointer to an
 instance. Unlinked instances get their own store, engine and watchdog.

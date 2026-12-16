@@ -1,6 +1,6 @@
 ;;; wasm-runtime.el --- Run WebAssembly in Wasmtime -*- lexical-binding: t -*-
 
-;; Version: 0.3.0.0.20261216.0
+;; Version: 0.3.0.1.20261216.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 
@@ -35,11 +35,13 @@ A linked instance inherits its provider's store limit."
 (declare-function wasm--native-unload "wasm-runtime-native" (core))
 
 (defconst wasm--module-directory
-  (file-name-directory (or load-file-name buffer-file-name))
+  (let* ((root (file-name-directory (or load-file-name buffer-file-name)))
+         (native (expand-file-name "native" root)))
+    (if (file-directory-p native) native root))
   "Directory containing the Wasmtime dynamic module.")
 
 (defun wasm--ensure-module ()
-  "Load the native backend alongside this Lisp file."
+  "Load the native backend from the package or source checkout."
   (unless (fboundp 'wasm--native-load)
     (unless (and (fboundp 'module-load) (bound-and-true-p module-file-suffix))
       (signal 'wasm-runtime-error '("This Emacs lacks dynamic module support")))

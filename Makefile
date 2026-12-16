@@ -64,6 +64,15 @@ package: native
 		mv "$$tmp/$$name.tar" "$(PACKAGE_OUTPUT)/$$name.tar"; \
 		printf '%s\n' "$(PACKAGE_OUTPUT)/$$name.tar"
 
+.PHONY: check-package
+check-package:
+	@set -eu; \
+		tmp=$$(mktemp -d); \
+		trap 'rm -rf "$$tmp"' EXIT; \
+		$(MAKE) package PACKAGE_OUTPUT="$$tmp"; \
+		HOME="$$tmp" "$(EMACS)" -Q --batch --module-assertions \
+			-l test/install.el "$$tmp"/wasm-runtime-*.tar
+
 .PHONY: major minor patch build rev
 major minor patch build rev:
 	@"$(EMACS)" -Q --script tools/bump-version.el $@

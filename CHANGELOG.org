@@ -2,6 +2,13 @@
 
 * Unreleased
 
+* 0.3.0.1.20261216.0
+
+** Fixed
+
+- Packaged native modules now reside in =native/= so Emacs 29 skips
+  them when generating autoloads with Paredit enabled.
+
 * 0.3.0.0.20261216.0
 
 ** Added
