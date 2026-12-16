@@ -45,13 +45,25 @@ for the archive and source checksums.
 
 #+begin_src emacs-lisp
 (require 'wasm-runtime)
-(with-wasm-core (core "/path/to/module.wasm")
+(wasm-let ((core "/path/to/module.wasm"))
   (wasm-call core "add" 20 22))
 #+end_src
 
-Each instance retains its globals and memory. =with-wasm-core= unloads
-it on every exit. For manual ownership, pair =wasm-load= with
-=wasm-unload=. Repeated unloads are safe.
+=wasm-let= accepts zero or more bindings. Each binding has the
+form =(name file [imports])=. As with =let=, all
+initializers run from left to right before any new names enter scope.
+Each instance retains its own globals and memory.
+
+#+begin_src emacs-lisp
+(wasm-let ((left "/path/to/module.wasm")
+           (right "/path/to/module.wasm"))
+  (list (wasm-call left "add" 20 22)
+        (wasm-call right "add" 1 2)))
+#+end_src
+
+=wasm-let= returns the last result and unloads cores in reverse order,
+including when a later load or the body fails. For manual ownership,
+pair =wasm-load= with =wasm-unload=. Repeated unloads are safe.
 
 Pass signed =i32= and =i64= as Lisp integers. Pass and receive =f32=
 and =f64= as unsigned IEEE 754 bit patterns, including the full 64-bit
@@ -66,13 +78,14 @@ The store keeps its token roots until it closes.
 * Link a memory import
 
 Pass an alist mapping module names to live cores to =(wasm-load file
-imports)= or to =with-wasm-core=. The reader below imports the provider's
+imports)= or as the third item in a =wasm-let= binding. Nest the forms so
+the reader can refer to the provider when importing its
 export named =memory= from module =source=.
 
 #+begin_src emacs-lisp
-(with-wasm-core (provider "/path/to/provider.wasm")
-  (with-wasm-core (reader "/path/to/reader.wasm"
-                          (list (cons "source" provider)))
+(wasm-let ((provider "/path/to/provider.wasm"))
+  (wasm-let ((reader "/path/to/reader.wasm"
+                     (list (cons "source" provider))))
     (wasm-call reader "size")))
 #+end_src
 
@@ -120,7 +133,7 @@ One 64 KiB page holds one allocation at a time.
 #+end_src
 
 #+begin_src emacs-lisp
-(with-wasm-core (core "/path/to/count-byte.wasm")
+(wasm-let ((core "/path/to/count-byte.wasm"))
   (wasm-call core "count_byte" (unibyte-string 0 255 0 17) 0))
 ;; => 2
 #+end_src

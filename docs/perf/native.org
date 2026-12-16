@@ -46,8 +46,7 @@ set -eu
 work=$(mktemp -d)
 mkdir "$work/base" "$work/candidate"
 git archive 6b7e96a | tar xf - -C "$work/base"
-git ls-files -co --exclude-standard -z | tar --null -T - -cf - |
-  tar xf - -C "$work/candidate"
+git archive 3161b75 | tar xf - -C "$work/candidate"
 cd "$work"
 (cd candidate && make native && emacs -Q --batch -L . -f batch-byte-compile wasm-runtime.el)
 (cd base && emacs -Q --batch -L . -f batch-byte-compile wasm-runtime.el)

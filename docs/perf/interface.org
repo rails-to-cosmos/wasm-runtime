@@ -54,8 +54,7 @@ set -eu
 out=$(mktemp -d)
 mkdir "$out/base" "$out/candidate"
 git archive 3161b75 | tar xf - -C "$out/base"
-git ls-files -co --exclude-standard -z | tar --null -T - -cf - |
-  tar xf - -C "$out/candidate"
+git archive 3dc5bcd | tar xf - -C "$out/candidate"
 cd "$out"
 for build in base candidate; do
   (cd "$build" && make native && emacs -Q --batch -L . -f batch-byte-compile wasm-runtime.el)

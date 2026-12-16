@@ -82,7 +82,7 @@
           (delete-file module)
           (wasm-test--diagnostic "missing.*module"))
         (load (locate-library "wasm-runtime") nil t)
-        (with-wasm-core (core "test/spec/i32.0.wasm")
+        (wasm-let ((core "test/spec/i32.0.wasm"))
           (should (= 42 (wasm-call core "add" 20 22))))
         ;; An upgraded wrapper must never silently call the already loaded module.
         (let ((wasm--expected-module-abi (1+ wasm--expected-module-abi)))

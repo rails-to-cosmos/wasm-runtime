@@ -1,0 +1,51 @@
+#+title: Binding multiple WebAssembly cores, 17 December 2026
+
+On macOS arm64 with Emacs 31.2, binding two independent cores with
+=wasm-let= took a median 1.85 ms, compared with 1.90 ms for two nested
+=with-wasm-core= forms. Differences changed sign between rounds for
+every workload. No consistent speedup or slowdown emerged.
+
+| Median per operation (µs) | 9ede80f | 0.5.0.0.20261217.0 | Change |
+|---------------------------+---------+--------------------+--------|
+| Load, add and unload one  | 972.970 |            952.910 | -2.06% |
+| Load, add and unload two  | 1895.080 |          1850.791 | -2.34% |
+| Add on a loaded core      |   1.469 |              1.459 | -0.68% |
+| Count over 256 bytes      |   8.818 |              8.996 | +2.02% |
+
+The [[file:bindings.csv][raw samples]] contain 56 trial means per build and workload.
+Each run measures the [[file:bench.el][common operations]] followed by 50 [[file:bindings.el][pairs]] per trial.
+The two handles each call the same i32 guest once. Addition and byte
+count exclude binding time. No budget was specified. These source builds
+exclude package verification, Emacs startup and installation. Memory
+use and other platforms were outside this timing comparison.
+
+* Reproduction
+
+Run from the 0.5.0.0.20261217.0 checkout with the Wasmtime 51.0.0 C API
+under =wasmtime/=. Repeat with rounds 3 and 4 and the build order
+=new base base new=. Combine the two CSV files with a single header.
+
+#+begin_src sh
+set -eu
+export WASMTIME_DIR="$PWD/wasmtime"
+out=$(mktemp -d)
+mkdir "$out/base" "$out/new"
+git archive 9ede80f | tar xf - -C "$out/base"
+git ls-files -co --exclude-standard -z | tar --null -T - -cf - | tar xf - -C "$out/new"
+cd "$out"
+for build in base new; do
+  (cd "$build"; make native
+   emacs -Q --batch -L . -f batch-byte-compile wasm-runtime.el)
+done
+echo build,round,trial,load_us,add_us,count_us,pair_us > bindings.csv
+for round in 1 2; do
+  for build in base new new base; do
+    (cd "$build"
+     emacs -Q --batch -L . -l docs/perf/bench.el -l ../new/docs/perf/bindings.el > samples
+     head -7 samples > common
+     tail -7 samples > pair
+     paste -d, common pair | sed "s/^/$build,$round,/") >> bindings.csv
+  done
+done
+echo "$out/bindings.csv"
+#+end_src

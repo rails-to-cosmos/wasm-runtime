@@ -66,9 +66,13 @@ Closing one handle leaves the other instances and their memory usable.
 
 Ordinary traps preserve state changes. A deadline or fuel trap closes
 only the affected instance handle, and prior writes remain visible
-through linked cores. `with-wasm-core` unloads its core on exit. The
-finalizer performs the same cleanup for unreachable handles. Closing
-the last handle joins the watchdog and releases the store and engine.
+through linked cores. `wasm-let` loads cores in order before binding their
+names. It unloads them in reverse order on every exit, including a
+failed load. For example, if the second load fails, the first handle
+is released before the error reaches the caller. The legacy
+`with-wasm-core` macro expands to one binding. The finalizer releases
+unreachable handles. Closing the last handle joins the watchdog and
+releases the store and engine.
 
 See the [Lisp API and limits](../../README.org), [pinned suites](../../test/README.org)
 and [performance reports](../perf/index.org).

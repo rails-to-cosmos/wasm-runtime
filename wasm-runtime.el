@@ -1,6 +1,6 @@
 ;;; wasm-runtime.el --- Run WebAssembly in Wasmtime -*- lexical-binding: t -*-
 
-;; Version: 0.4.0.0.20261216.0
+;; Version: 0.5.0.0.20261217.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 
@@ -183,15 +183,28 @@ Return nil for void, a value for one result, or a list in result order."
   (wasm--ensure-module)
   (wasm--native-unload core))
 
-(cl-defmacro with-wasm-core ((var file &optional imports) &rest body)
-  "Load FILE with IMPORTS as VAR, run BODY, and unload the core on exit."
-  (declare (indent 1) (debug ((symbolp form &optional form) body)))
-  (let ((core (make-symbol "core")))
-    `(let* ((,core (wasm-load ,file ,imports))
-            (,var ,core))
+(defmacro wasm-let (bindings &rest body)
+  "Load WebAssembly cores according to BINDINGS and return the value of BODY.
+Each binding is (VAR FILE [IMPORTS]).  As in `let', evaluate the
+initializers from left to right before binding any variables.
+Unload all loaded cores in reverse order on exit, even if a load fails."
+  (declare (indent 1) (debug ((&rest (symbolp form &optional form)) body)))
+  (let ((cores (make-symbol "cores")))
+    `(let (,cores)
        (unwind-protect
-           (progn ,@body)
-         (wasm-unload ,core)))))
+           (let ,(mapcar
+                  (lambda (binding)
+                    (cl-destructuring-bind (var file &optional imports) binding
+                      `(,var (car (push (wasm-load ,file ,imports) ,cores)))))
+                  bindings)
+             ,@body)
+         (mapc #'wasm-unload ,cores)))))
+
+(defmacro with-wasm-core (binding &rest body)
+  "Load a single BINDING for BODY.  Prefer `wasm-let' for new code."
+  (declare (indent 1) (debug ((symbolp form &optional form) body))
+           (obsolete wasm-let "2026-12-17"))
+  `(wasm-let (,binding) ,@body))
 
 (provide 'wasm-runtime)
 ;;; wasm-runtime.el ends here

@@ -8,12 +8,48 @@
 
 (defconst wasm-test--file (wasm-test--path "core.wasm"))
 
+(ert-deftest wasm-test-let-empty ()
+  (should (= 42 (wasm-let () 41 42))))
+
+(ert-deftest wasm-test-let-parallel ()
+  (let ((first wasm-test--file))
+    (should (= 0 (wasm-let ((first first) (second first))
+                   (wasm-call first "add" 7)
+                   (wasm-call second "get"))))))
+
+(ert-deftest wasm-test-let-reassignment ()
+  (let ((saved (wasm-let ((left wasm-test--file) (right wasm-test--file))
+                 (prog1 (list left right)
+                   (setq left right)))))
+    (dolist (core saved)
+      (should-error (wasm-call core "get") :type 'wasm-runtime-error))))
+
+(ert-deftest wasm-test-let-compatibility ()
+  (wasm-let ((source (wasm-test--path "spec/memory_grow.5.wasm")))
+    (wasm-call source "grow")
+    ;; Expand the legacy call explicitly to avoid an obsolescence warning.
+    (should (= 2 (eval (macroexpand-1
+                        '(with-wasm-core (child file imports)
+                           (wasm-call child "grow")))
+                       `((file . ,(wasm-test--path "spec/memory_grow.6.wasm"))
+                         (imports . (("grown-memory" . ,source)))))))))
+
+(ert-deftest wasm-test-let-partial-load ()
+  (let (events)
+    (cl-letf (((symbol-function 'wasm-load)
+               (lambda (file &optional _imports)
+                 (push file events)
+                 (if (= file 3) (error "Load failed") file)))
+              ((symbol-function 'wasm-unload) (lambda (core) (push (- core) events))))
+      (should-error (wasm-let ((_a 1) (_b 2) (_c 3)) (ert-fail "Unexpected body")))
+      (should (equal (reverse events) '(1 2 3 -2 -1))))))
+
 (ert-deftest wasm-test-state-and-lifetime ()
   (let ((core (wasm-load wasm-test--file)))
     (unwind-protect
         (progn
           (should-not (wasm-call core "add" -2147483648))
-          (with-wasm-core (other wasm-test--file)
+          (wasm-let ((other wasm-test--file))
             (should (= 0 (wasm-call other "get"))))
           (should (= -2147483648 (wasm-call core "get"))))
       (wasm-unload core))
@@ -21,7 +57,7 @@
     (should-error (wasm-call core "get") :type 'wasm-runtime-error)))
 
 (ert-deftest wasm-test-integer-contract ()
-  (with-wasm-core (core wasm-test--file)
+  (wasm-let ((core wasm-test--file))
     (dolist (n '(-9223372036854775808 9223372036854775807))
       (should (= n (wasm-call core "wide" n))))
     (dolist (call '(("unknown") ("get" 1) ("add") ("add" 0.5)
@@ -32,7 +68,7 @@
     (should (= 0 (wasm-call core "get")))))
 
 (ert-deftest wasm-test-binary-memory-and-traps ()
-  (with-wasm-core (core wasm-test--file)
+  (wasm-let ((core wasm-test--file))
     (let ((bytes (unibyte-string 0 10 128 255)))
       (dotimes (index (length bytes))
         (should (= (aref bytes index) (wasm-call core "byte" bytes index)))
@@ -44,7 +80,7 @@
 (ert-deftest wasm-test-unwind ()
   (let (saved)
     (should-error
-     (with-wasm-core (core wasm-test--file)
+     (wasm-let ((core wasm-test--file))
        (setq saved core)
        (wasm-call core "missing"))
      :type 'wasm-runtime-error)
@@ -52,20 +88,20 @@
     (should-error (wasm-call saved "get") :type 'wasm-runtime-error)))
 
 (ert-deftest wasm-test-timeout ()
-  (with-wasm-core (core wasm-test--file)
+  (wasm-let ((core wasm-test--file))
     (let ((wasm-runtime-timeout 0.2))
       (should-error (wasm-call core "spin") :type 'wasm-runtime-timeout))
     (should-error (wasm-call core "get") :type 'wasm-runtime-error)))
 
 (ert-deftest wasm-test-count-byte ()
-  (with-wasm-core (core wasm-test--file)
+  (wasm-let ((core wasm-test--file))
     (should (= 3 (wasm-call core "count_byte" 0 6 ?a)))
     (should (= 0 (wasm-call core "count_byte" (unibyte-string) 0)))
     (should (= 2 (wasm-call core "count_byte" (unibyte-string 255 0 255) 255)))
     (should (= 0 (wasm-call core "count_byte" (unibyte-string 255) 0)))))
 
 (ert-deftest wasm-test-memory-bounds ()
-  (with-wasm-core (core wasm-test--file)
+  (wasm-let ((core wasm-test--file))
     (should (= 0 (wasm-call core "byte" 65535 1 0)))
     (dolist (addr '(-1 65536))
       (should-error (wasm-call core "byte" addr 1 0) :type 'wasm-runtime-error))
@@ -108,7 +144,7 @@
     (ert-set-test name (make-ert-test :name name :body (lambda () (wasm-test--probe suite))))))
 
 (ert-deftest wasm-test-mixed-results ()
-  (with-wasm-core (core (wasm-test--path "values.wasm"))
+  (wasm-let ((core (wasm-test--path "values.wasm")))
     ;; Negative zero, NaN payloads, and token zero must survive the round trip.
     (dolist (args '((#x80000000 #xfff8000000000123 0)
                     (#xffc01234 #x8000000000000000 nil)
@@ -118,7 +154,7 @@
       (should-error (apply #'wasm-call core "echo" args) :type 'wasm-runtime-error))))
 
 (ert-deftest wasm-test-externref-lifetime ()
-  (with-wasm-core (core (wasm-test--path "values.wasm"))
+  (wasm-let ((core (wasm-test--path "values.wasm")))
     (dolist (token '(-9223372036854775808 9223372036854775807 0 nil))
       (wasm-call core "save" token)
       (garbage-collect)
@@ -126,32 +162,32 @@
 
 (ert-deftest wasm-test-funcref-lifetime ()
   (let ((file (wasm-test--path "values.wasm")) ref)
-    (with-wasm-core (core file)
+    (wasm-let ((core file))
       (setq ref (wasm-call core "function"))
       (garbage-collect)
       (should (= 42 (wasm-call core "apply" ref)))
       (should-error (wasm-call core "apply" nil) :type 'wasm-runtime-error))
-    (with-wasm-core (other file)
+    (wasm-let ((other file))
       (should-error (wasm-call other "apply" ref) :type 'wasm-runtime-error))))
 
 (ert-deftest wasm-test-memory-limit ()
   (should (= wasm-runtime-memory-pages 256))
-  (with-wasm-core (core (wasm-test--path "spec/memory_grow.0.wasm"))
+  (wasm-let ((core (wasm-test--path "spec/memory_grow.0.wasm")))
     (should (= 0 (wasm-call core "grow" 256)))
     (should (= -1 (wasm-call core "grow" 1)))
     (should (= 256 (wasm-call core "size")))))
 
 (ert-deftest wasm-test-memory-import-lifetime ()
-  (with-wasm-core (source (wasm-test--path "spec/memory_grow.5.wasm"))
+  (wasm-let ((source (wasm-test--path "spec/memory_grow.5.wasm")))
     (let ((file (wasm-test--path "spec/memory_grow.6.wasm"))
           (imports (list (cons "grown-memory" source))))
       ;; The imported memory needs at least two pages.
       (should-error (wasm-load file imports) :type 'wasm-runtime-error)
       (should (= 1 (wasm-call source "grow")))
-      (with-wasm-core (middle file imports)
+      (wasm-let ((middle file imports))
         (should (= 2 (wasm-call middle "grow")))
-        (with-wasm-core (leaf (wasm-test--path "spec/memory_grow.7.wasm")
-                              (list (cons "grown-imported-memory" middle)))
+        (wasm-let ((leaf (wasm-test--path "spec/memory_grow.7.wasm")
+                         (list (cons "grown-imported-memory" middle))))
           (should (= 3 (wasm-call source "grow")))
           (should (= 4 (wasm-call leaf "size")))
           (wasm-unload source)
@@ -162,18 +198,18 @@
           (should (= 5 (wasm-call leaf "size"))))))))
 
 (ert-deftest wasm-test-import-timeout ()
-  (with-wasm-core (source wasm-test--file)
-    (with-wasm-core (child (wasm-test--path "import.wasm") (list (cons "source" source)))
+  (wasm-let ((source wasm-test--file))
+    (wasm-let ((child (wasm-test--path "import.wasm") (list (cons "source" source))))
       (should-error (wasm-call child "spin") :type 'wasm-runtime-timeout)
       (should-error (wasm-call child "spin") :type 'wasm-runtime-error :exclude-subtypes t)
       (should (= 99 (wasm-call source "byte" 0 1 0))))))
 
 (ert-deftest wasm-test-pywasm-fibonacci ()
-  (with-wasm-core (core (wasm-test--path "pywasm/fibonacci.wasm"))
+  (wasm-let ((core (wasm-test--path "pywasm/fibonacci.wasm")))
     (should (= 55 (wasm-call core "fibonacci" 10)))))
 
 (ert-deftest wasm-test-function-label ()
-  (with-wasm-core (core (wasm-test--path "branch.wasm"))
+  (wasm-let ((core (wasm-test--path "branch.wasm")))
     (should (= 42 (wasm-call core "go")))
     (should (= 42 (wasm-call core "maybe" 1)))
     (should (= 7 (wasm-call core "maybe" 0)))))
@@ -188,7 +224,7 @@
       (error "Expected a new live instance"))))
 
 (ert-deftest wasm-test-native-lifetime ()
-  (with-wasm-core (retained wasm-test--file)
+  (wasm-let ((retained wasm-test--file))
     (garbage-collect)
     (let ((baseline (wasm--native-live-cores)))
       (should (> baseline 0))
@@ -205,13 +241,13 @@
 (ert-deftest wasm-test-oversized-buffer ()
   ;; The allocator grows memory to two pages on its first call.
   (let ((wasm-runtime-memory-pages 2))
-    (with-wasm-core (core (wasm-test--path "native.wasm"))
+    (wasm-let ((core (wasm-test--path "native.wasm")))
       (should-error (wasm-call core "read" (make-string 131073 0) 0)
                     :type 'wasm-runtime-error :exclude-subtypes t)
       (should-error (wasm-call core "read" 65536 1 0) :type 'wasm-runtime-error))))
 
 (ert-deftest wasm-test-native-buffer ()
-  (with-wasm-core (core (wasm-test--path "native.wasm"))
+  (wasm-let ((core (wasm-test--path "native.wasm")))
     (let ((bytes (apply #'unibyte-string (number-sequence 0 255))))
       ;; Latin-1 text must be rejected even when every character fits a byte.
       (should-error (wasm-call core "read" "é" 0) :type 'wasm-runtime-error)
@@ -225,7 +261,7 @@
       (should (= 17 (wasm-call core "λ"))))))
 
 (ert-deftest wasm-test-native-vector-result ()
-  (with-wasm-core (core (wasm-test--path "vector.wasm"))
+  (wasm-let ((core (wasm-test--path "vector.wasm")))
     (should-error (wasm-call core "vector") :type 'wasm-runtime-error
                   :exclude-subtypes t)))
 

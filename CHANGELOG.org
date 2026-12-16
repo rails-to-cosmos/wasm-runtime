@@ -2,6 +2,14 @@
 
 * Unreleased
 
+* 0.5.0.0.20261217.0
+
+** Added
+
+- =wasm-let= binds zero or more cores with parallel =let= semantics.
+  Replace =(with-wasm-core (core file) ...)= with =(wasm-let ((core file)) ...)=.
+  The old macro remains available for compatibility.
+
 * 0.4.0.0.20261216.0
 
 ** Added

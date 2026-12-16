@@ -42,8 +42,7 @@ for round in 1 2; do
   out=$(mktemp -d)
   mkdir "$out/base" "$out/candidate"
   git archive 5db942a | tar xf - -C "$out/base"
-  git ls-files -co --exclude-standard -z | tar --null -T - -cf - |
-    tar xf - -C "$out/candidate"
+  git archive 9ede80f | tar xf - -C "$out/candidate"
   for build in base candidate; do
     (cd "$out/$build"
      make package
