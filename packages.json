@@ -1,0 +1,8 @@
+[
+  {
+    "main": "wasm-runtime.el",
+    "files": {
+      "wasm-runtime.el": "."
+    }
+  }
+]

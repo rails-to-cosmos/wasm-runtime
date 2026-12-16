@@ -1,0 +1,29 @@
+#+title: wasm-runtime roadmap
+#+TODO: TODO STARTED | DONE
+
+Work through milestones in order. Mark at most one =STARTED=.
+Mark a milestone =DONE= when its checks pass.
+
+* DONE 1. Run integer modules in pure Emacs Lisp
+
+- [X] Pass 738 returns and 20 traps from the [[file:../test/README.org][pinned integer suites]].
+- [X] Run the compiled Fibonacci example and count bytes in guest memory.
+- [X] Pass ERT on macOS and Linux without an external runtime.
+
+* TODO 2. Extend upstream test coverage
+
+- [ ] Run the pinned control flow and memory suites against the interpreter.
+- [ ] Record passing, failing and excluded cases by suite and source line.
+- [ ] Add missing instructions until all executable cases in those suites pass.
+
+* TODO 3. Run a verified F★ module
+
+- [ ] Verify a byte counter in F★ and extract C through KaRaMeL.
+- [ ] Compile an import-free module and document the toolchain versions.
+- [ ] Compare its output with =cl-count= on empty buffers and all byte values.
+
+* TODO 4. Evaluate Org Glance log replay
+
+- [ ] Define how the guest returns record indices.
+- [ ] Match Lisp replay order, tombstones, counts and maximum sequence across batches.
+- [ ] Measure complete replay time and memory use, including data transfer, before choosing a backend.

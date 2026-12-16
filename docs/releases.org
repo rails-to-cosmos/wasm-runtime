@@ -1,0 +1,28 @@
+#+title: Versioning and releases
+
+The =Version= header in [[file:../wasm-runtime.el][wasm-runtime.el]] defines
+=MAJOR.MINOR.PATCH.BUILD.YYYYMMDD.REV=. The [[file:../packages.json][package manifest]]
+selects the files for the ELPA archive.
+
+1. Record each user-visible change under [[file:../CHANGELOG.org::*Unreleased][Unreleased]] in Added, Changed,
+   Fixed or Removed. Omit internal refactors.
+2. Run one target from the repository root. Each target stamps the local
+   date, moves pending entries under the new version and opens a fresh
+   =Unreleased= section. The previous heading must match the package header.
+
+   | Target       | Effect                                          |
+   |--------------+-------------------------------------------------|
+   | =make major= | Increment MAJOR and reset MINOR, PATCH, BUILD and REV |
+   | =make minor= | Increment MINOR and reset PATCH, BUILD and REV |
+   | =make patch= | Increment PATCH and reset BUILD and REV |
+   | =make build= | Increment BUILD and reset REV |
+   | =make rev=   | Increment REV on the same date, otherwise reset it to zero |
+
+3. Run =make check= for strict byte compilation and ERT.
+4. Run =make package= from a clean checkout. Use ~make package DEV=1~ for
+   local changes. The default builder is =../elpa/package.mk=. Override
+   =ELPA_TOOLS= to select another ELPA checkout. Find the tarball in
+   =dist/packages/=.
+
+Bump the version whenever published package contents change. These
+targets neither commit nor publish.

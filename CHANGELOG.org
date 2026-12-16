@@ -1,0 +1,12 @@
+#+title: wasm-runtime changelog
+
+* Unreleased
+
+* 0.1.0.0.20261216.0
+
+** Added
+
+- =wasm-load=, =wasm-call= and =wasm-unload= run integer WebAssembly functions in Emacs Lisp.
+- =with-wasm-core= releases the instance on return, error or quit.
+- =wasm-call= accepts a leading byte buffer through the guest allocator.
+- =wasm-runtime-timeout= limits each load and call.

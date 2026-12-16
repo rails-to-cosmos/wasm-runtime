@@ -1,0 +1,37 @@
+(module
+  (global $n (mut i32) (i32.const 0))
+  (func (export "add") (param i32)
+    (global.set $n (i32.add (global.get $n) (local.get 0))))
+  (func (export "get") (result i32) (global.get $n))
+  (func (export "wide") (param i64) (result i64) (local.get 0))
+  (func (export "spin") (loop $again (br $again)))
+
+  (memory (export "memory") 1)
+  (data (i32.const 0) "abcaba")
+  ;; Accept one outstanding allocation. Require an exact pointer and size.
+  (global $size (mut i32) (i32.const -1))
+  (func (export "og_alloc") (param i32) (result i32)
+    (if (i32.ne (global.get $size) (i32.const -1)) (then unreachable))
+    (global.set $size (local.get 0))
+    (i32.const 17))
+  (func (export "og_free") (param i32 i32)
+    (if (i32.ne (local.get 0) (i32.const 17)) (then unreachable))
+    (if (i32.ne (local.get 1) (global.get $size)) (then unreachable))
+    (global.set $size (i32.const -1)))
+  (func (export "size") (result i32) (global.get $size))
+  (func $byte (export "byte") (param i32 i32 i32) (result i32)
+    (if (i32.ge_u (local.get 2) (local.get 1)) (then unreachable))
+    (i32.load8_u (i32.add (local.get 0) (local.get 2))))
+  (func (export "count_byte") (param $ptr i32) (param $len i32)
+        (param $needle i32) (result i32)
+    (local $i i32) (local $count i32)
+    (block $done
+      (loop $next
+        (br_if $done (i32.eq (local.get $i) (local.get $len)))
+        (local.set $count
+          (i32.add (local.get $count)
+            (i32.eq (call $byte (local.get $ptr) (local.get $len) (local.get $i))
+                    (local.get $needle))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+    (local.get $count)))

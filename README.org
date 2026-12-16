@@ -1,0 +1,95 @@
+#+title: wasm-runtime
+
+Run trusted WebAssembly modules in pure Emacs Lisp on Emacs 29.1 or later.
+Add =wasm-runtime.el= to =load-path=.
+
+[[file:docs/index.org][Documentation]] · [[file:docs/roadmap.org][Roadmap]] · [[file:CHANGELOG.org][Changelog]] · [[file:docs/releases.org][Releases]]
+
+* Call an export
+
+#+begin_src emacs-lisp
+(require 'wasm-runtime)
+(with-wasm-core (core "/path/to/module.wasm")
+  (wasm-call core "add" 20 22))
+#+end_src
+
+Each instance preserves its globals and memory across calls.
+=with-wasm-core= unloads it on every exit. For longer lifetimes, call
+=wasm-load= and =wasm-unload= directly. Repeated unloads are safe.
+
+Functions accept signed =i32= or =i64= integers and return one signed
+integer or =nil= for a void result.
+
+* Pass bytes
+
+Pass a unibyte string first. Encode text with =encode-coding-string=.
+The guest must export 32-bit =memory=, ~og_alloc(i32) -> i32~ and
+~og_free(i32, i32) -> void~. The interpreter copies the bytes and passes
+the pointer and length as two leading =i32= arguments. After allocation,
+it calls =og_free= on return or trap. A timeout discards the instance
+without further guest calls.
+
+* Count a byte
+
+Compile =count-byte.wat= with ~wat2wasm count-byte.wat -o count-byte.wasm~.
+One 64 KiB page holds one allocation at a time.
+
+#+begin_src wat
+(module
+  (memory (export "memory") 1)
+
+  (func (export "og_alloc") (param $size i32) (result i32)
+    (if (i32.gt_u (local.get $size) (i32.const 65536))
+      (then unreachable))
+    (i32.const 0))
+
+  (func (export "og_free") (param i32 i32))
+
+  (func (export "count_byte")
+    (param $ptr i32) (param $len i32) (param $byte i32) (result i32)
+    (local $index i32) (local $count i32)
+    (block $done
+      (loop $next
+        (br_if $done (i32.ge_u (local.get $index) (local.get $len)))
+        (local.set $count
+          (i32.add (local.get $count)
+            (i32.eq (local.get $byte)
+              (i32.load8_u (i32.add (local.get $ptr) (local.get $index))))))
+        (local.set $index (i32.add (local.get $index) (i32.const 1)))
+        (br $next)))
+    (local.get $count)))
+#+end_src
+
+#+begin_src emacs-lisp
+(with-wasm-core (core "/path/to/count-byte.wasm")
+  (wasm-call core "count_byte" (unibyte-string 0 255 0 17) 0))
+;; => 2
+#+end_src
+
+* Supported subset
+
+Use valid version 1 core binaries without imports. The interpreter checks
+structure and bounds but does not implement full WebAssembly validation.
+
+- Integer constants, comparisons, arithmetic, shifts, rotations, bit
+  counts, sign extension and width conversions.
+- Direct calls, locals, globals, =drop=, =select=, =return=, =br= and
+  =br_if=. Blocks, loops and conditionals require empty signatures.
+- One fixed, unshared 32-bit memory, active data segments, =memory.size=,
+  =i32.load=, =i32.load8_u=, =i32.store= and =i32.store8=.
+- One unused =funcref= table. Modules may export functions, globals and
+  memory. Lisp can call only functions.
+
+Unsupported features include floating point, indirect calls and memory
+growth. The interpreter rejects unsupported sections and instructions.
+
+* Limits and errors
+
+- Binary and linear memory each have a 16 MiB limit (256 memory pages).
+- Execution permits 64 nested function and block frames combined.
+- Each load or call has a 10 million step budget and a five-second
+  default deadline set by =wasm-runtime-timeout=.
+- Traps signal =wasm-runtime-error= and preserve the current state.
+  Exhausting either budget signals =wasm-runtime-timeout= and unloads the core.
+
+Run =make check= to compile and run the [[file:test/README.org][fixture tests]].
