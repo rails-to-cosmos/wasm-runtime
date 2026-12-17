@@ -1,0 +1,201 @@
+#+title: Reading and writing WebAssembly text from Emacs
+
+WAT is the WebAssembly text format. A =.wat= file describes a module
+with parenthesized expressions. A =.wasm= file encodes the same module
+as binary instructions. You can write WAT by hand, assemble it and
+call the result from Emacs.
+
+If you know Lisp, start with the parentheses. Then follow the values
+on the WebAssembly operand stack. By the end you will be able to read
+the byte counter in [[file:../test/core.wat][test/core.wat]] and change the bytes it sees.
+
+* Get 42 from a module you wrote
+
+Follow [[file:../README.org::*Build and install][Build and install]] through =make native=. Install [[https://github.com/WebAssembly/wabt][WABT]] for
+=wat2wasm= and =wasm2wat=. Run the shell commands from the repository
+root. Put the examples in a scratch directory under =dist/=.
+
+#+begin_src sh
+mkdir -p dist/wat
+#+end_src
+
+Save this as =dist/wat/add.wat=.
+
+#+begin_src wat
+(module
+  (func $sum (export "add")
+    (param $a i32) (param $b i32) (result i32)
+    (i32.add (local.get $a) (local.get $b))))
+#+end_src
+
+Assemble it and call it in a fresh Emacs process.
+
+#+begin_src sh
+wat2wasm dist/wat/add.wat -o dist/wat/add.wasm
+emacs -Q --batch -L . -l wasm-runtime --eval \
+  '(wasm-let ((m "dist/wat/add.wasm")) (princ (wasm-call m "add" 20 22)))'
+#+end_src
+
+Expect =42=. From the repository root, run =emacs -Q -L . docs/wat.org=
+to open this guide. In the guide buffer, type =M-x cd RET .. RET= once
+to set the working directory to the repository root. Put point after
+each Lisp form and type =C-x C-e= to evaluate it. Run the shell commands
+in your terminal from the same root.
+
+#+begin_src emacs-lisp
+(require 'wasm-runtime)
+(wasm-let ((m "dist/wat/add.wasm"))
+  (wasm-call m "add" 20 22))
+;; => 42
+#+end_src
+
+* Read the function from the outside in
+
+| WAT                              | Meaning in this example |
+|----------------------------------+-------------------------|
+| =(module ...)=                   | Groups the definitions in one binary. |
+| =(func $sum ...)=                | Defines a function named =$sum= inside the module. |
+| =(export "add")=                 | Makes that function callable by the host as ="add"=. |
+| =(param $a i32)=                 | Names the first 32-bit integer input. |
+| =(result i32)=                   | Requires one 32-bit integer on return. |
+| =(local.get $a)=                 | Pushes the value of the parameter onto the stack. |
+| =(i32.add ...)=                  | Pops two integers and pushes their sum. |
+
+The dollar sign marks a WAT identifier. The quoted name is part of the
+module's public interface. Rename =$sum= to =$total= and the Lisp call
+still works. Rename the export to ="total"= and the Lisp call must use
+="total"= too. A line comment begins with =;;=.
+
+* Follow the stack
+
+Disassemble the binary to see the same instructions in execution order.
+
+#+begin_src sh
+wasm2wat dist/wat/add.wasm
+#+end_src
+
+Look for these three instructions inside the function. WABT normally
+omits local names from the binary, so the parameters appear as indices
+starting at zero. Use =wat2wasm --debug-names= to keep the names.
+
+#+begin_example
+local.get 0
+local.get 1
+i32.add
+#+end_example
+
+| After instruction | Stack, top on the right |
+|-------------------+-------------------------|
+| Entry             | =[]=                    |
+| =local.get 0=     | =[20]=                  |
+| =local.get 1=     | =[20, 22]=              |
+| =i32.add=         | =[42]=                  |
+
+The original expression used folded syntax. The assembler emits the
+operand instructions before the operation. At the end of the function
+the remaining value becomes the result.
+
+Try changing =i32.add= to =i32.sub= and assembling again. Predict the
+answer before reloading the module. The first operand is the left side
+of the subtraction, so the result is =20 - 22=, or =-2=. A fresh
+=wasm-let= loads the edited binary. An existing instance keeps its code.
+
+* Find the state
+
+The [[file:../test/core.wat][counter module]] also exports ="add"=, but it takes one argument and
+updates a mutable global. Look at these definitions from that file.
+
+#+begin_src wat
+(global $n (mut i32) (i32.const 0))
+(func (export "add") (param i32)
+  (global.set $n (i32.add (global.get $n) (local.get 0))))
+(func (export "get") (result i32) (global.get $n))
+#+end_src
+
+A local belongs to one function invocation. The global belongs to
+the instance and survives calls. The absence of a =result= on =add=
+means Emacs receives =nil=. Try the checked-in binary.
+
+#+begin_src emacs-lisp
+(wasm-let ((a "test/core.wasm") (b "test/core.wasm"))
+  (list (wasm-call a "add" 7)
+        (wasm-call a "get")
+        (wasm-call b "get")))
+;; => (nil 7 0)
+#+end_src
+
+* Trace a byte through memory and a loop
+
+Linear memory is a byte array. In =test/core.wat= the declaration
+=(memory (export "memory") 1)= starts it at one 64 KiB page. A data
+segment puts the six bytes of =abcaba= at offset zero.
+
+#+begin_src emacs-lisp
+(wasm-let ((c "test/core.wasm"))
+  (list (wasm-call c "count_byte" 0 6 ?a)
+        (wasm-call c "count_byte" (unibyte-string 0 255 0 17) 0)))
+;; => (3 2)
+#+end_src
+
+Both calls reach the same three-parameter function. The first passes
+address 0, length 6 and the character code 97. For the second,
+=wasm-runtime= calls the guest's =og_alloc=, copies four bytes, passes
+their address and length followed by the value 0, then calls =og_free=.
+The allocator names are a convention of [[file:../README.org::*Count a byte][this runtime]].
+
+Open [[file:../test/core.wat][the source]] at =count_byte= and follow one iteration.
+
+1. The integer locals =$i= and =$count= start at zero.
+2. =br_if $done= exits the enclosing =block= when =$i= equals =$len=.
+3. =call $byte= checks the index and reads the byte at =$ptr + $i=.
+   The instruction =i32.load8_u= widens the byte to an unsigned value
+   from 0 to 255. At index zero in =abcaba= it reads 97.
+4. =i32.eq= produces 1 on a match and 0 otherwise. Adding that result
+   to =$count= counts matches without a separate conditional.
+5. The function increments =$i=. Branching to the =loop= label =$next=
+   starts the next iteration. Branching to the =block= label =$done=
+   continues after the block, where =local.get $count= supplies the result.
+
+* Let a second module change the answer
+
+Save this complete module as =dist/wat/writer.wat=. Its import requests
+a memory named ="memory"= from a provider called ="source"=.
+
+#+begin_src wat
+(module
+  (import "source" "memory" (memory 1))
+  (func (export "write") (param i32)
+    (i32.store8 (i32.const 0) (local.get 0))))
+#+end_src
+
+#+begin_src sh
+wat2wasm dist/wat/writer.wat -o dist/wat/writer.wasm
+#+end_src
+
+Use =wasm-let*= so the second binding can use the first handle.
+The imports alist connects ="source"= to the counter. The writer stores
+the low eight bits of its argument at address zero.
+
+#+begin_src emacs-lisp
+(wasm-let* ((counter "test/core.wasm")
+            (writer "dist/wat/writer.wasm" (list (cons "source" counter))))
+  (wasm-call writer "write" ?z)
+  (wasm-call counter "count_byte" 0 6 ?a))
+;; => 2
+#+end_src
+
+The bytes now spell =zbcaba=. A fresh counter starts with =abcaba=
+again. Try writing =?a= instead and predict the result.
+
+* Diagnose a failed experiment
+
+| Symptom | First check |
+|---------+-------------|
+| =wat2wasm= reports a type mismatch | Trace the stack and compare its final values with the declared results. |
+| Loading the writer fails | Check the import name, exported memory and provider handle. |
+| An export cannot be found | Compare the Lisp string with the quoted =export= name. |
+| A call traps | Check memory bounds and look for an explicit =unreachable= instruction. |
+
+For more examples, see [[https://developer.mozilla.org/en-US/docs/WebAssembly/Guides/Understanding_the_text_format][MDN's WebAssembly text format guide]] and the
+[[https://github.com/WebAssembly/wabt][WABT tools]]. The [[file:../README.org::*Handle an error][runtime error examples]] show which failures let you reuse
+an instance.

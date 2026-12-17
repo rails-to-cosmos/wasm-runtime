@@ -228,6 +228,8 @@
     (garbage-collect)
     (let ((baseline (wasm--native-live-cores)))
       (should (> baseline 0))
+      (should-error (wasm-load (wasm-test--path "import.wasm")) :type 'wasm-runtime-error)
+      (should (= baseline (wasm--native-live-cores)))
       (let ((other (wasm-load wasm-test--file)))
         (should (= (1+ baseline) (wasm--native-live-cores)))
         (wasm-unload other)

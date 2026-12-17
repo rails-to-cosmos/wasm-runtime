@@ -82,7 +82,6 @@ typedef struct {
   Store* owner;
   wasmtime_instance_t instance;
   size_t handles;
-  bool live;
 } Core;
 
 typedef struct {
@@ -110,9 +109,13 @@ static emacs_value SignalFailure(emacs_env* env, const Failure* problem) {
   return NULL;
 }
 
+static void SetFailure(Failure* problem, const char* message) {
+  snprintf(problem->text, sizeof(problem->text), "%s", message);
+}
+
 static emacs_value Fail(emacs_env* env, const char* message) {
   Failure problem = {0};
-  snprintf(problem.text, sizeof(problem.text), "%s", message);
+  SetFailure(&problem, message);
   return SignalFailure(env, &problem);
 }
 
@@ -366,14 +369,10 @@ static void ReleaseStore(Store* owner) {
 }
 
 static void CloseCore(Core* guest) {
-  if (guest->owner) {
-    ReleaseStore(guest->owner);
-    guest->owner = NULL;
-  }
-  if (guest->live) {
-    guest->live = false;
-    live_cores--;
-  }
+  if (!guest->owner) return;
+  ReleaseStore(guest->owner);
+  guest->owner = NULL;
+  live_cores--;
 }
 
 static void ReleaseCoreHandle(Core* guest) {
@@ -478,8 +477,7 @@ static bool GetExport(Core* guest, const char* name, size_t length,
 static Store* NewStore(Failure* problem) {
   Store* owner = calloc(1, sizeof(*owner));
   if (!owner) {
-    snprintf(problem->text, sizeof(problem->text),
-             "Unable to allocate a Wasmtime store");
+    SetFailure(problem, "Unable to allocate a Wasmtime store");
     return NULL;
   }
   owner->cores = 1;
@@ -493,8 +491,7 @@ static Store* NewStore(Failure* problem) {
     owner->engine = wasm_engine_new_with_config(config);
   }
   if (!owner->engine) {
-    snprintf(problem->text, sizeof(problem->text),
-             "Unable to create Wasmtime engine");
+    SetFailure(problem, "Unable to create Wasmtime engine");
     ReleaseStore(owner);
     return NULL;
   }
@@ -532,11 +529,11 @@ static Core* ResolveMemoryImport(emacs_env* env, emacs_value bindings,
   const wasm_name_t* module = wasm_importtype_module(import);
   const wasm_name_t* name = wasm_importtype_name(import);
   Core* provider = FindProvider(env, bindings, module);
-  if (!provider || !provider->live ||
+  if (!provider || !provider->owner ||
       !GetExport(provider, name->size ? name->data : "", name->size,
                  WASMTIME_EXTERN_MEMORY, memory)) {
-    snprintf(problem->text, sizeof(problem->text),
-             "No live provider exports the requested WebAssembly memory");
+    SetFailure(problem,
+               "No live provider exports the requested WebAssembly memory");
     return NULL;
   }
   return provider;
@@ -545,45 +542,42 @@ static Core* ResolveMemoryImport(emacs_env* env, emacs_value bindings,
 static bool Instantiate(emacs_env* env, Core* guest, const uint8_t* bytes,
                         size_t size, struct timespec until, int64_t pages,
                         emacs_value bindings, Failure* problem) {
-  guest->owner = NewStore(problem);
-  if (!guest->owner) return false;
-  wasmtime_module_t* module = CompileModule(guest->owner, bytes, size, problem);
+  Store* owner = NewStore(problem);
+  if (!owner) return false;
+  guest->owner = owner;
+  live_cores++;
+  wasmtime_module_t* module = CompileModule(owner, bytes, size, problem);
   if (!module) return false;
+
   wasm_importtype_vec_t imports;
   wasmtime_module_imports(module, &imports);
   wasmtime_extern_t memory;
   size_t count = imports.size;
-  if (count > 0) {
-    Core* provider = count == 1
-                         ? ResolveMemoryImport(env, bindings, imports.data[0],
-                                               &memory, problem)
-                         : NULL;
-    wasm_importtype_vec_delete(&imports);
+  Core* provider = count == 1
+                       ? ResolveMemoryImport(env, bindings, imports.data[0],
+                                             &memory, problem)
+                       : NULL;
+  wasm_importtype_vec_delete(&imports);
+
+  bool ok = false;
+  if (count && !provider) {
+    if (count > 1) SetFailure(problem, "Only one memory import is supported");
+    goto cleanup;
+  }
+  if (provider) {
     wasmtime_module_delete(module);
-    if (!provider) {
-      if (count > 1)
-        snprintf(problem->text, sizeof(problem->text),
-                 "Only one memory import is supported");
-      return false;
-    }
-    ReleaseStore(guest->owner);
-    guest->owner = provider->owner;
-    guest->owner->cores++;
+    ReleaseStore(owner);
+    owner = provider->owner;
+    guest->owner = owner;
+    owner->cores++;
     // Wasmtime requires the module and its imports to use the store's engine.
-    module = CompileModule(guest->owner, bytes, size, problem);
-    if (!module) {
-      wasmtime_extern_delete(&memory);
-      return false;
-    }
+    module = CompileModule(owner, bytes, size, problem);
+    if (!module) goto cleanup;
   } else {
-    wasm_importtype_vec_delete(&imports);
-    Store* owner = guest->owner;
     owner->store = wasmtime_store_new(owner->engine, NULL, NULL);
     if (!owner->store || !StartWatchdog(&owner->timer, owner->engine)) {
-      snprintf(problem->text, sizeof(problem->text),
-               "Unable to create Wasmtime store or watchdog");
-      wasmtime_module_delete(module);
-      return false;
+      SetFailure(problem, "Unable to create Wasmtime store or watchdog");
+      goto cleanup;
     }
     owner->context = wasmtime_store_context(owner->store);
     owner->memory_limit = (size_t)pages * 65536;
@@ -591,9 +585,7 @@ static bool Instantiate(emacs_env* env, Core* guest, const uint8_t* bytes,
                            64, 16, 1);
   }
 
-  Store* owner = guest->owner;
-  bool ok = BeginExecution(owner, until, problem);
-  if (ok) {
+  if (BeginExecution(owner, until, problem)) {
     wasm_trap_t* trap = NULL;
     wasmtime_error_t* error =
         wasmtime_instance_new(owner->context, module, count ? &memory : NULL,
@@ -602,8 +594,10 @@ static bool Instantiate(emacs_env* env, Core* guest, const uint8_t* bytes,
     if (!ok) CaptureFailure(problem, error, trap);
     ok = EndExecution(owner, until, ok, problem);
   }
-  wasmtime_module_delete(module);
-  if (count) wasmtime_extern_delete(&memory);
+
+cleanup:
+  if (module) wasmtime_module_delete(module);
+  if (provider) wasmtime_extern_delete(&memory);
   return ok;
 }
 
@@ -646,8 +640,6 @@ static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
     FinalizeCore(guest);
     return NULL;
   }
-  guest->live = true;
-  live_cores++;
   return handle;
 }
 
@@ -705,29 +697,21 @@ static wasmtime_valkind_t ValueKind(const wasm_valtype_t* type) {
   wasmtime_valtype_t native;
   wasmtime_valtype_new(type, &native);
   wasmtime_valkind_t kind = UNSUPPORTED_KIND;
-  switch (native.kind) {
-    case WASMTIME_VALTYPE_KIND_I32:
-      kind = WASMTIME_I32;
-      break;
-    case WASMTIME_VALTYPE_KIND_I64:
-      kind = WASMTIME_I64;
-      break;
-    case WASMTIME_VALTYPE_KIND_F32:
-      kind = WASMTIME_F32;
-      break;
-    case WASMTIME_VALTYPE_KIND_F64:
-      kind = WASMTIME_F64;
-      break;
-    case WASMTIME_VALTYPE_KIND_REF:
-      if (native.reftype.nullable) {
-        if (native.reftype.heaptype.kind == WASMTIME_HEAPTYPE_KIND_EXTERN)
-          kind = WASMTIME_EXTERNREF;
-        if (native.reftype.heaptype.kind == WASMTIME_HEAPTYPE_KIND_FUNC)
-          kind = WASMTIME_FUNCREF;
-      }
-      break;
-    default:
-      break;
+  // Wasmtime 51 assigns the four scalar kinds consecutive indices 0–3.
+  static const wasmtime_valkind_t scalars[] = {
+      [WASMTIME_VALTYPE_KIND_I32] = WASMTIME_I32,
+      [WASMTIME_VALTYPE_KIND_I64] = WASMTIME_I64,
+      [WASMTIME_VALTYPE_KIND_F32] = WASMTIME_F32,
+      [WASMTIME_VALTYPE_KIND_F64] = WASMTIME_F64,
+  };
+  if (native.kind < sizeof(scalars) / sizeof(*scalars)) {
+    kind = scalars[native.kind];
+  } else if (native.kind == WASMTIME_VALTYPE_KIND_REF &&
+             native.reftype.nullable) {
+    if (native.reftype.heaptype.kind == WASMTIME_HEAPTYPE_KIND_EXTERN)
+      kind = WASMTIME_EXTERNREF;
+    if (native.reftype.heaptype.kind == WASMTIME_HEAPTYPE_KIND_FUNC)
+      kind = WASMTIME_FUNCREF;
   }
   wasmtime_valtype_delete(&native);
   return kind;
@@ -792,8 +776,7 @@ static bool RunWithBuffer(Core* guest, const wasmtime_func_t* function,
              bytes, size);
     ok = Run(guest, function, args, nargs, results, nresults, problem);
   } else {
-    snprintf(problem->text, sizeof(problem->text),
-             "Guest allocation is out of memory bounds");
+    SetFailure(problem, "Guest allocation is out of memory bounds");
   }
 
   if (!problem->timeout) {
@@ -1041,7 +1024,7 @@ static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   if (!TimeoutValue(env, args[2], &until)) return NULL;
   Core* guest = GetCore(env, args[0]);
   if (!guest) return NULL;
-  if (!guest->live) return Fail(env, "The core is unloaded");
+  if (!guest->owner) return Fail(env, "The core is unloaded");
 
   ptrdiff_t name_size;
   char* name = CopyUtf8(env, args[1], &name_size);
@@ -1066,16 +1049,18 @@ static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
     return Fail(env,
                 "Unsupported WebAssembly call signature or argument count");
   }
-  wasmtime_val_t* values = count ? calloc(count, sizeof(*values)) : NULL;
-  wasmtime_val_t single = {0};
-  wasmtime_val_t* output =
-      nresults <= 1 ? &single : calloc(nresults, sizeof(*output));
-  if ((count && !values) || !output) {
-    free(values);
-    if (nresults > 1) free(output);
+  if (nresults > SIZE_MAX - count) {
     wasm_functype_delete(type);
     return Fail(env, "Unable to allocate WebAssembly call values");
   }
+  size_t slots = count + nresults;
+  wasmtime_val_t local[4] = {0};
+  wasmtime_val_t* values = slots <= 4 ? local : calloc(slots, sizeof(*values));
+  if (!values) {
+    wasm_functype_delete(type);
+    return Fail(env, "Unable to allocate WebAssembly call values");
+  }
+  wasmtime_val_t* output = nresults ? values + count : NULL;
   bool ok = ConvertArguments(env, guest, params, leading, values, args + 4);
   wasm_functype_delete(type);
 
@@ -1108,13 +1093,11 @@ static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
       ok = EndExecution(guest->owner, until, ok, &problem);
     }
   }
-  UnrootValues(values, count);
-  free(values);
   free(bytes);
   emacs_value lisp_result =
       ok ? ConvertResults(env, guest, output, nresults) : NULL;
-  UnrootValues(output, nresults);
-  if (nresults > 1) free(output);
+  UnrootValues(values, slots);
+  if (values != local) free(values);
   if (!ok) {
     if (problem.timeout) CloseCore(guest);
     return SignalFailure(env, &problem);

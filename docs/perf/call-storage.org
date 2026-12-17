@@ -1,0 +1,64 @@
+#+title: Native call storage and cleanup, 17 December 2026
+
+The revised runtime stores up to four argument and result values on
+the stack. Larger calls use one heap buffer for both groups. This
+removes one heap allocation from the two-argument addition and one
+from the three-input, three-output reference test in the test suite.
+
+| Median per operation (µs) | 393548a | Revised | Change |
+|---------------------------+---------+---------+--------|
+| Load, add and unload      | 834.315 | 838.186 | +0.46% |
+| Add on a loaded core      | 1.442   | 1.430   | -0.87% |
+| Count a byte              | 9.632   | 9.632   |  0.00% |
+| Return two integers       | 1.456   | 1.449   | -0.48% |
+| Select a float            | 1.756   | 1.717   | -2.22% |
+| Select an external token  | 2.260   | 2.250   | -0.42% |
+| Link and grow memory      | 1314.485 | 1336.050 | +1.64% |
+| Load, add and unload two  | 1622.849 | 1625.033 | +0.13% |
+
+Addition and external token selection were slightly faster in all four
+rounds. Every other workload changed direction. The largest increase
+was in linked memory, where the per-round change ranged from −0.31%
+to +4.10%. The measurements do not establish a consistent slowdown.
+
+* Method
+
+Each cell is the median of 56 trial means in microseconds on macOS
+arm64 with Emacs 31.2, byte-compiled Lisp, Apple Clang 21 at =-O3= and
+the static Wasmtime 51.0.0 C API. The [[file:call-storage.csv][samples]] combine [[file:bench.el][single-core calls]],
+[[file:extended.el][typed calls and linked memory]] and [[file:bindings.el][two independent cores]]. The linked
+workload includes loading three modules, growing memory and unloading
+the providers. The byte count scans 256 bytes.
+
+No time budget was specified. These tests exclude Emacs startup, package
+installation, checksum verification and memory consumption. They time
+source builds on one machine. Other platforms were checked separately
+for build or runtime compatibility.
+
+To reproduce, set =WASMTIME_DIR= to the absolute SDK directory and run
+the following commands from this checkout. Repeat with rounds 3 and 4,
+reversing the order of the two sequences. Each process emits seven rows
+per script. Match rows by trial position within each group of seven.
+
+#+begin_src sh
+set -eu
+out=$(mktemp -d)
+mkdir "$out/base" "$out/new"
+git archive 393548a | tar xf - -C "$out/base"
+git ls-files -co --exclude-standard -z | tar --null -T - -cf - | tar xf - -C "$out/new"
+for build in base new; do
+  (cd "$out/$build"
+   make native
+   emacs -Q --batch -L . -f batch-byte-compile wasm-runtime.el)
+done
+for round in 1 2; do
+  builds="base new new base"
+  if test "$round" = 2; then builds="new base base new"; fi
+  for build in $builds; do
+    (cd "$out/$build"
+     emacs -Q --batch -L . -l docs/perf/bench.el -l docs/perf/extended.el \
+       -l docs/perf/bindings.el) >> "$out/$build.$round"
+  done
+done
+echo "$out"
+#+end_src

@@ -1,6 +1,6 @@
 ;;; wasm-runtime.el --- Run WebAssembly in Wasmtime -*- lexical-binding: t -*-
 
-;; Version: 0.6.0.0.20261217.0
+;; Version: 0.6.0.0.20261217.1
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 

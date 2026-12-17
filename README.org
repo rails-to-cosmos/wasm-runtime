@@ -1,145 +1,193 @@
 #+title: wasm-runtime
 
-Run trusted WebAssembly modules in Wasmtime, inside Emacs.
+Run trusted WebAssembly modules inside Emacs with Wasmtime. This walkthrough
+loads a counter, passes it binary data, then links a second module to its
+memory. The first examples use compiled modules from this repository.
 
-[[file:docs/index.org][Documentation]] · [[file:docs/roadmap.org][Roadmap]] · [[file:CHANGELOG.org][Changelog]] · [[file:docs/releases.org][Releases]] · [[file:CODESTYLE.org][Code style]]
+New to =.wat= files? [[file:docs/wat.org][Write a WebAssembly function and call it from Emacs]].
 
 * Build and install
 
-Use Emacs 29.1 or later with module support, a C compiler and the
-[[https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.0][Wasmtime 51.0.0 C API]] for your OS and CPU. Extract the archive into
-=wasmtime/= or set =WASMTIME_DIR= to its root. If header discovery
-fails, set =EMACS_INCLUDE_DIR= to the directory containing =emacs-module.h=.
-On Windows, build from an MSYS2 UCRT64 shell with the MinGW C API archive.
+Use Emacs 29.1 or later with dynamic module support, its =emacs-module.h=
+header, a C compiler and Make. On Windows, use an MSYS2 UCRT64 shell and
+the MinGW SDK.
 
-To install from [[https://github.com/rails-to-cosmos/elpa][rails-to-cosmos ELPA]], follow the [[https://github.com/rails-to-cosmos/elpa#install][archive setup instructions]]
-and run =M-x package-install RET wasm-runtime RET=. After each install
-or upgrade, run =make native= in the installed package directory with
-=WASMTIME_DIR= set as above. Restart Emacs if the old module was loaded.
+#+begin_src sh
+git clone https://github.com/rails-to-cosmos/wasm-runtime.git
+cd wasm-runtime
+#+end_src
 
-For a full source checkout, run the following commands.
+Download the [[https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.0][Wasmtime 51.0.0 C API]] for your OS and CPU. Extract it so
+=wasmtime/include/wasmtime.h= and =wasmtime/lib/libwasmtime.a= exist in
+the checkout. Alternatively, set =WASMTIME_DIR= to the absolute path of
+the extracted SDK. If Make cannot find =emacs-module.h=, set
+=EMACS_INCLUDE_DIR= to its directory.
 
 #+begin_src sh
 make native
-make check
-make dist
+emacs -Q --batch -L . -l wasm-runtime --eval \
+  '(wasm-let ((c "test/spec/i32.0.wasm")) (princ (wasm-call c "add" 20 22)))'
 #+end_src
 
-=make native= links Wasmtime statically. To run from source, add the
-checkout to =load-path=. Keep =wasm-runtime.el= beside the native module.
-=make check= and =make test= compile the code and run [[file:test/README.org][ERT]].
+Expect =42=. For an interactive session, run =emacs -Q -L . README.org=
+from the same directory. Put point after each Lisp form below and type
+=C-x C-e=. Keep the checkout as the buffer's working directory so the
+relative paths resolve.
 
-=make package= bundles the Lisp interface, native module, metadata and
-Wasmtime license. It writes the tarball and its SHA-256 checksum under
-=dist/packages/<os>-<cpu>/=, such as =darwin-arm64=, =linux-x86_64=,
-or =windows-x86_64=. Set =PACKAGE_OUTPUT= to change the parent directory.
-=make dist= also installs and checks its tarball in a fresh Emacs profile.
-=make check-package= runs the same check with temporary output.
+** Install for regular use
 
-Use =package-install-file= on the matching OS and CPU. Emacs checks the
-package's platform and native module digest the first time you call the
-runtime. If the previous version already loaded its native module in
-this session, restart Emacs after upgrading. See [[file:docs/releases.org][release verification]]
-for the archive and source checksums.
+Run =make dist= and install the printed tarball with
+=M-x package-install-file=. It includes the native library for the build
+machine's OS and CPU. Emacs verifies the platform and module checksum
+on first use. Restart Emacs after upgrading a loaded module.
+
+Alternatively, follow the [[https://github.com/rails-to-cosmos/elpa#install][archive setup instructions]] for [[https://github.com/rails-to-cosmos/elpa][rails-to-cosmos ELPA]]
+and run =M-x package-install RET wasm-runtime RET=. This package ships
+source. After each installation or upgrade, use
+=M-x find-library RET wasm-runtime RET= to locate the installed package.
+Run the following command in its directory with your absolute SDK path.
+
+#+begin_src sh
+make native WASMTIME_DIR=/absolute/path/to/wasmtime
+#+end_src
+
+Restart Emacs if the previous module was loaded. The examples below
+use the checkout's =test/= directory.
 
 * Call an export
 
+The [[file:test/core.wat][counter]] starts at zero. Its =add= function updates a global and
+returns no value, so Emacs receives =nil=. The =get= function returns
+the current value.
+
 #+begin_src emacs-lisp
 (require 'wasm-runtime)
-(wasm-let ((core "/path/to/module.wasm"))
-  (wasm-call core "add" 20 22))
+
+(wasm-let ((counter "test/core.wasm"))
+  (list (wasm-call counter "add" 40)
+        (wasm-call counter "add" 2)
+        (wasm-call counter "get")))
+;; => (nil nil 42)
 #+end_src
 
-=wasm-let= accepts zero or more bindings. Each binding has the
-form =(name file [imports])=. As with =let=, all
-initializers run from left to right before any new names enter scope.
-Group independent instances in one =wasm-let=. Each has its own globals
-and memory.
+Use =wasm-let= for independent instances. Loading the same file twice
+gives each instance its own globals and memory.
 
 #+begin_src emacs-lisp
-(wasm-let ((left "/path/to/module.wasm")
-           (right "/path/to/module.wasm"))
-  (list (wasm-call left "add" 20 22)
-        (wasm-call right "add" 1 2)))
+(wasm-let ((left "test/core.wasm")
+           (right "test/core.wasm"))
+  (wasm-call left "add" 7)
+  (list (wasm-call left "get") (wasm-call right "get")))
+;; => (7 0)
 #+end_src
 
-Both =wasm-let= and =wasm-let*= return the last result and unload cores
-in reverse order, including when a later load or the body fails.
-For manual ownership, pair =wasm-load= with =wasm-unload=. Repeated
-unloads are safe.
-
-Pass signed =i32= and =i64= as Lisp integers. Pass and receive =f32=
-and =f64= as unsigned IEEE 754 bit patterns, including the full 64-bit
-range. One result is returned directly, multiple results as a list in
-declared order, and void as =nil=.
-
-Use =nil= for a null =funcref= or =externref=. A non-null =funcref= is
-an opaque handle accepted by its original live core. An =externref= is
-a signed 64-bit integer token with stable identity within its store.
-The store keeps its token roots until it closes.
-
-* Link a memory import
-
-The reader imports the provider's =memory= export under the module
-name =source=. Its imports list needs the live =provider= handle.
-Use =wasm-let*= when a binding depends on an earlier one. Like
-=let*=, it makes each name available to the following bindings.
-Pass the imports alist as the third item in the reader binding or as
-the second argument to =wasm-load=.
-
-#+begin_src emacs-lisp
-(wasm-let* ((provider "/path/to/provider.wasm")
-            (reader "/path/to/reader.wasm" (list (cons "source" provider))))
-  (wasm-call reader "size"))
-#+end_src
-
-Wasmtime checks the named memory's type and limits. Linked cores share
-its contents and size. Closing one core leaves the memory available to
-the other linked cores.
-
-* Pass bytes
-
-Pass a unibyte string first. Encode text with =encode-coding-string=.
-The guest must export unshared 32-bit =memory=, ~og_alloc(i32) -> i32~
-and ~og_free(i32, i32) -> void~. The module copies the bytes and passes
-the pointer and length as leading =i32= arguments. After allocation,
-it calls =og_free= on return or ordinary trap. A timeout ends guest execution.
+Each binding is =(name file [imports])=. Like =let=, =wasm-let= evaluates
+all initializers before binding the names. Both =wasm-let= and =wasm-let*=
+return the last result and unload in reverse order, even if a later load
+or the body fails.
 
 * Count a byte
 
-Compile =count-byte.wat= with ~wat2wasm count-byte.wat -o count-byte.wasm~.
-One 64 KiB page holds one allocation at a time.
+A unibyte string in the first argument becomes a pointer and a byte
+length. Here the last argument selects the byte to count. The first
+call finds two bytes with value 0. The second counts
+the two ASCII letters =a= in UTF-8 text.
+
+#+begin_src emacs-lisp
+(wasm-let ((c "test/core.wasm"))
+  (list (wasm-call c "count_byte" (unibyte-string 0 255 0 17) 0)
+        (wasm-call c "count_byte" (encode-coding-string "aλa" 'utf-8) ?a)))
+;; => (2 2)
+#+end_src
+
+To accept bytes, a module must export unshared 32-bit =memory=,
+~og_alloc(i32) -> i32~ and ~og_free(i32, i32) -> void~. The runtime
+allocates space, copies the bytes, and calls the export with two leading
+=i32= arguments. It calls =og_free= on return or an ordinary trap.
+
+* Link a memory import
+
+Write a second module that changes the counter's initial memory from
+=abcaba= to =zbcaba=. Save this WebAssembly text as =writer.wat= in
+the checkout.
 
 #+begin_src wat
 (module
-  (memory (export "memory") 1)
-
-  (func (export "og_alloc") (param $size i32) (result i32)
-    (if (i32.gt_u (local.get $size) (i32.const 65536))
-      (then unreachable))
-    (i32.const 0))
-
-  (func (export "og_free") (param i32 i32))
-
-  (func (export "count_byte")
-    (param $ptr i32) (param $len i32) (param $byte i32) (result i32)
-    (local $index i32) (local $count i32)
-    (block $done
-      (loop $next
-        (br_if $done (i32.ge_u (local.get $index) (local.get $len)))
-        (local.set $count
-          (i32.add (local.get $count)
-            (i32.eq (local.get $byte)
-              (i32.load8_u (i32.add (local.get $ptr) (local.get $index))))))
-        (local.set $index (i32.add (local.get $index) (i32.const 1)))
-        (br $next)))
-    (local.get $count)))
+  (import "source" "memory" (memory 1))
+  (func (export "write") (param i32)
+    (i32.store8 (i32.const 0) (local.get 0))))
 #+end_src
 
+Compile it with [[https://github.com/WebAssembly/wabt][WABT]] in the same directory.
+
+#+begin_src sh
+wat2wasm writer.wat -o writer.wasm
+#+end_src
+
+Use =wasm-let*= when a binding needs an earlier handle. The imports
+alist maps the name =source= in the writer to the counter. Wasmtime
+checks the exported memory's type and limits. Passing the integer
+arguments =0 6= reads six bytes at address zero directly.
+
 #+begin_src emacs-lisp
-(wasm-let ((core "/path/to/count-byte.wasm"))
-  (wasm-call core "count_byte" (unibyte-string 0 255 0 17) 0))
-;; => 2
+(wasm-let* ((counter "test/core.wasm")
+            (writer "writer.wasm" (list (cons "source" counter))))
+  (list (wasm-call counter "count_byte" 0 6 ?a)
+        (wasm-call writer "write" ?z)
+        (wasm-call counter "count_byte" 0 6 ?a)))
+;; => (3 nil 2)
+#+end_src
+
+* Return multiple values and references
+
+The [[file:test/values.wat][values module]] echoes a 32-bit float, a 64-bit float and an external
+reference. Results arrive in declaration order. The second call passes
+a function reference back to its originating instance.
+
+#+begin_src emacs-lisp
+(wasm-let ((v "test/values.wasm"))
+  (list (wasm-call v "echo" 0 0 17)
+        (wasm-call v "apply" (wasm-call v "function"))))
+;; => ((0 0 17) 42)
+#+end_src
+
+- Pass =i32= and =i64= as signed integers. Pass and receive =f32= and
+  =f64= as unsigned IEEE 754 bit patterns. For example, =#x3f800000=
+  represents 1.0 as =f32=.
+- Use =nil= for a null reference. An =externref= token is a signed 64-bit
+  integer with stable identity until its store closes. A =funcref= handle
+  works only with its original live instance.
+
+* Handle an error
+
+An ordinary trap leaves the instance usable. This example asks for a
+byte just past the end of a one-byte buffer, then reads a valid index.
+Handle =wasm-runtime-timeout= first because it is a subtype of
+=wasm-runtime-error= and closes the instance.
+
+#+begin_src emacs-lisp
+(wasm-let ((c "test/core.wasm"))
+  (condition-case err
+      (wasm-call c "byte" (unibyte-string 65) 1)
+    (wasm-runtime-timeout (signal (car err) (cdr err)))
+    (wasm-runtime-error
+     (wasm-call c "byte" (unibyte-string 65) 0))))
+;; => 65
+#+end_src
+
+For a handle that must outlive a single form, use =wasm-load= and
+=wasm-unload=. The optional second argument to =wasm-load= is the same
+imports alist used above. Repeated unloads are safe. Here =spin= loops
+until the runtime interrupts it. Load a fresh instance to try again.
+
+#+begin_src emacs-lisp
+(let ((c (wasm-load "test/core.wasm")))
+  (unwind-protect
+      (condition-case nil
+          (wasm-call c "spin")
+        (wasm-runtime-timeout 'stopped))
+    (wasm-unload c)))
+;; => stopped
 #+end_src
 
 * Module constraints and errors
@@ -161,3 +209,12 @@ One 64 KiB page holds one allocation at a time.
   Fuel or deadline exhaustion signals =wasm-runtime-timeout= and closes
   the affected core. Linked cores stay usable and retain any writes to
   their shared memory.
+
+* Development
+
+Run =make check= for the [[file:test/README.org][test suite]] and =make check-package= for a clean
+installation. =make package= writes the tarball and SHA-256 sidecar under
+=dist/packages/<os>-<cpu>/=. Set =PACKAGE_OUTPUT= to change the parent
+directory. =make dist= also checks the installation.
+
+[[file:docs/index.org][Documentation]] · [[file:docs/roadmap.org][Roadmap]] · [[file:CHANGELOG.org][Changelog]] · [[file:docs/releases.org][Releases]] · [[file:CODESTYLE.org][Code style]]

@@ -2,6 +2,18 @@
 
 * Unreleased
 
+* 0.6.0.0.20261217.1
+
+** Added
+
+- The [[file:docs/wat.org][WebAssembly text guide]] shows how to assemble a module, trace its
+  instructions and call it from Emacs.
+
+** Changed
+
+- The [[file:README.org][README]] now walks through runnable examples of state, byte
+  transfers, shared memory, references and error handling.
+
 * 0.6.0.0.20261217.0
 
 ** Added

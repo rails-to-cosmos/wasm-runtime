@@ -39,6 +39,8 @@ The provider and its consumers share the same memory and can re-export
 it. A store permits one memory, with a default cap of 256 pages and a
 configurable maximum of 1024 pages. It keeps allocated instances until
 the last core closes and allows 64 instance slots over its lifetime.
+A handle is live while it owns a store reference. A failed load releases
+that reference through the same cleanup path as an explicit unload.
 Closing one handle leaves the other instances and their memory usable.
 
 ## Tracing a typed call
@@ -50,8 +52,11 @@ Closing one handle leaves the other instances and their memory usable.
 2. Null references map to `nil`. A non-null function reference can only
    go back to its originating live core. Its handle retains the identity
    used for that check. External-reference integers map to store-local
-   tokens rooted for the store's lifetime. Each invocation releases its
-   temporary argument and result roots after conversion.
+   tokens rooted for the store's lifetime. Arguments and results occupy
+   separate parts of one buffer. Up to four values fit on the stack, so
+   a call such as `add(20, 22)` uses two input slots and one output slot
+   without allocating a heap buffer. Larger calls allocate one buffer.
+   Cleanup releases all temporary roots on success and failure.
 3. The native module sets fuel and the relative epoch deadline, then
    arms the store's watchdog. The watchdog uses a monotonic clock,
    advances only its engine's epoch and never calls Emacs. Completion
