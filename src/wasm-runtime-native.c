@@ -32,6 +32,9 @@ __declspec(dllexport) int emacs_module_init(struct emacs_runtime*);
     WASMTIME_VERSION_PATCH != 0
 #error "Build wasm-runtime against the Wasmtime 51.0.0 C API"
 #endif
+#ifndef WASMTIME_FEATURE_WAT
+#error "Build wasm-runtime with the Wasmtime C API's WAT feature enabled"
+#endif
 
 WASM_MODULE_EXPORT int plugin_is_GPL_compatible;
 
@@ -178,6 +181,12 @@ static bool Expired(struct timespec until) {
          (now.tv_sec == until.tv_sec && now.tv_nsec >= until.tv_nsec);
 }
 
+static bool CheckDeadline(struct timespec until, Failure* problem) {
+  if (!Expired(until)) return true;
+  *problem = (Failure){.text = "WebAssembly deadline expired", .timeout = true};
+  return false;
+}
+
 #if defined(__APPLE__) || defined(_WIN32)
 static struct timespec Remaining(struct timespec until) {
   struct timespec now = MonotonicNow();
@@ -317,11 +326,7 @@ static void StopWatchdog(Watchdog* timer) {
 
 static bool BeginExecution(Store* owner, struct timespec until,
                            Failure* problem) {
-  if (Expired(until)) {
-    *problem =
-        (Failure){.text = "WebAssembly deadline expired", .timeout = true};
-    return false;
-  }
+  if (!CheckDeadline(until, problem)) return false;
   wasmtime_error_t* error =
       wasmtime_context_set_fuel(owner->context, FUEL_LIMIT);
   if (error) {
@@ -345,12 +350,7 @@ static bool EndExecution(Store* owner, struct timespec until, bool success,
   timer->armed = false;
   WakeWatchdog(timer);
   UnlockWatchdog(timer);
-  if (Expired(until)) {
-    *problem =
-        (Failure){.text = "WebAssembly deadline expired", .timeout = true};
-    return false;
-  }
-  return success;
+  return CheckDeadline(until, problem) && success;
 }
 
 static void ReleaseStore(Store* owner) {
@@ -601,6 +601,34 @@ cleanup:
   return ok;
 }
 
+static bool InstantiateInput(emacs_env* env, Core* guest, const uint8_t* bytes,
+                             size_t size, bool wat, struct timespec until,
+                             int64_t pages, emacs_value bindings,
+                             Failure* problem) {
+  // Keep the binary load path for .wat files containing a binary module.
+  if (!wat || (size >= 4 && memcmp(bytes, "\0asm", 4) == 0))
+    return Instantiate(env, guest, bytes, size, until, pages, bindings,
+                       problem);
+
+  wasm_byte_vec_t binary;
+  wasmtime_error_t* error =
+      wasmtime_wat2wasm((const char*)bytes, size, &binary);
+  if (error) {
+    CaptureFailure(problem, error, NULL);
+    return false;
+  }
+
+  bool ok = false;
+  if (binary.size > BYTE_LIMIT) {
+    SetFailure(problem, "Assembled WebAssembly binary exceeds 16 MiB");
+  } else if (CheckDeadline(until, problem)) {
+    ok = Instantiate(env, guest, (const uint8_t*)binary.data, binary.size,
+                     until, pages, bindings, problem);
+  }
+  wasm_byte_vec_delete(&binary);
+  return ok;
+}
+
 static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
                             void* data) {
   (void)nargs;
@@ -614,13 +642,13 @@ static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   ptrdiff_t path_size;
   char* path = CopyUtf8(env, args[0], &path_size);
   if (!path) return NULL;
+  size_t path_length = (size_t)path_size - 1;
+  bool wat = path_length >= 4 && memcmp(path + path_length - 4, ".wat", 4) == 0;
   size_t size = 0;
-  uint8_t* bytes =
-      strlen(path) == (size_t)path_size - 1 ? ReadModule(path, &size) : NULL;
+  uint8_t* bytes = strlen(path) == path_length ? ReadModule(path, &size) : NULL;
   free(path);
   if (!bytes)
-    return Fail(env,
-                "Unable to read a nonempty WebAssembly binary up to 16 MiB");
+    return Fail(env, "Unable to read a nonempty WebAssembly file up to 16 MiB");
   Core* guest = calloc(1, sizeof(*guest));
   if (!guest) {
     free(bytes);
@@ -628,8 +656,8 @@ static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   }
   guest->handles = 1;
   Failure problem = {0};
-  bool ok =
-      Instantiate(env, guest, bytes, size, until, pages, args[3], &problem);
+  bool ok = InstantiateInput(env, guest, bytes, size, wat, until, pages,
+                             args[3], &problem);
   free(bytes);
   if (!ok) {
     FinalizeCore(guest);

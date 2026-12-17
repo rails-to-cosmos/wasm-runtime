@@ -1,0 +1,70 @@
+#+title: Loading WebAssembly text in Emacs, 17 December 2026
+
+Loading, calling and unloading the counter took a median 750.16 µs
+from text and 708.47 µs from binary on the same runtime. Text added
+41.69 µs (5.88%). Across four rounds the extra cost ranged from 3.32%
+to 8.53%. A loaded instance can serve many calls without parsing again.
+
+| Workload (median µs)          | 14ea997 | With WAT support | Change |
+|-------------------------------+---------+------------------+--------|
+| Binary counter, full cycle    | 711.620 |          708.471 | -0.44% |
+| Binary i32, load and add      | 870.930 |          848.889 | -2.53% |
+| Add on a loaded core          |   1.446 |            1.450 | +0.28% |
+| Count bytes on a loaded core  |   9.767 |            9.696 | -0.73% |
+
+The previous runtime accepted only binary input. The table compares
+the same binaries across revisions. The small increase in addition
+time changed direction between rounds.
+
+* Reproduce the comparison
+
+The [[file:wat-load.el][counter benchmark]] loads a fresh instance, adds 42, reads the
+result, checks it and unloads the instance. One trial averages 50
+iterations. The two forms are [[file:../../test/core.wat][core.wat]] (1,672 bytes) and its checked-in
+[[file:../../test/core.wasm][binary]] (406 bytes). The [[file:bench.el][existing benchmark]] also checks binary
+loading, addition on a loaded core and counting over 256 bytes.
+
+The [[file:wat-load.csv][raw samples]] contain 56 trial means per workload and build. Each
+round uses two runs of seven trials in fresh processes. The labels
+=base= and =new= use binary files on the previous and current runtime.
+The =wat= rows use text on the current runtime and leave the separate
+binary benchmarks blank. The two scripts run in separate processes.
+
+Measurements used macOS arm64, Emacs 31.2, byte-compiled Lisp, Apple
+Clang 21 at =-O3= and Wasmtime 51.0.0. Timings exclude Emacs startup,
+installation and package verification. No time budget was specified.
+These small fixtures do not measure peak memory, large modules or
+performance on other platforms.
+
+Set =WASMTIME_DIR= to the absolute SDK directory and run from the
+checkout containing this report.
+
+#+begin_src sh
+set -eu
+out=$(mktemp -d)
+mkdir -p "$out/base" "$out/new"
+git archive 14ea997 |tar xf - -C "$out/base"
+git ls-files -co --exclude-standard -z |tar --null -T - -cf - |tar xf - -C "$out/new"
+for build in base new; do
+  (cd "$out/$build"; make native; emacs -Q --batch -L . -f batch-byte-compile wasm-runtime.el)
+done
+cd "$out"
+for round in 1 2 3 4; do
+  order="base new wat wat new base"
+  case $round in
+    2) order="wat new base base new wat";;
+    3) order="new base wat wat base new";;
+    4) order="base wat new new wat base";;
+  esac
+  for mode in $order; do
+    build=$mode; ext=wasm
+    if test "$mode" = wat; then build=new; ext=wat; fi
+    (cd "$build"
+     emacs -Q --batch -L . -l ../new/docs/perf/wat-load.el "test/core.$ext") >> "$mode.$round"
+    if test "$mode" != wat; then
+      (cd "$build"; emacs -Q --batch -L . -l docs/perf/bench.el) >> "$mode.common.$round"
+    fi
+  done
+done
+echo "$out"
+#+end_src

@@ -1,5 +1,6 @@
 #+title: Performance reports
 
+- [[file:wat-load.org][Loading WebAssembly text in Emacs]]
 - [[file:call-storage.org][Native call storage and cleanup]]
 - [[file:bindings.org][Binding multiple WebAssembly cores]]
 - [[file:distribution.org][First use of a packaged native module]]

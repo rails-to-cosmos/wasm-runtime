@@ -1,6 +1,7 @@
 #+title: Test fixtures
 
-ERT reads the checked-in binaries and JSON. Regeneration is optional.
+ERT reads WebAssembly text, binaries and JSON. The native module
+assembles =.wat= files in memory. Regenerating binaries is optional.
 
 * Native regression tests
 
@@ -10,11 +11,16 @@ ownership and garbage collection, interruption, binary transfers, mixed
 results, reference lifetimes, memory limits and shared memory after
 unload or timeout.
 
+The WAT cases link two text modules, read shared memory after closing
+the provider, check syntax error locations and verify memory and time
+limits. Binary files still load with a =.wat= suffix. Text in a =.wasm=
+file must fail binary validation.
+
 Run =make check-package= to install the tarball in a temporary profile
-and call the compiled addition fixture. The test verifies the platform
-and SHA-256 checksums for the archive, sources and module. It checks
-diagnostics for missing, corrupt and incompatible artifacts and upgrades
-in a running Emacs. Autoload generation runs =check-parens= to reproduce
+and call both a binary addition module and a WAT byte counter. The test
+verifies the platform and SHA-256 checksums for the archive, sources
+and module. It checks diagnostics for missing, corrupt and incompatible
+artifacts and upgrades in a running Emacs. Autoload generation runs =check-parens= to reproduce
 Paredit's syntax check on Emacs 29.
 
 * Compatibility report

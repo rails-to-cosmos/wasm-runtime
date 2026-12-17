@@ -128,6 +128,7 @@
 
 (ert-deftest wasm-test-invalid-module ()
   (wasm-test--reject "corrupt")
+  (wasm-test--reject "(module)")
   (wasm-test--reject (unibyte-string 0 97 115 109 2 0 0 0))
   (wasm-test--reject (concat wasm-test--header (unibyte-string 1 4 1 96)))
   ;; (module (import "m" "g" (global i32)))
@@ -215,6 +216,43 @@
     (should (= 7 (wasm-call core "maybe" 0)))))
 
 (declare-function wasm--native-live-cores "wasm-runtime-native" ())
+
+(ert-deftest wasm-test-wat-import ()
+  (let ((file (make-temp-file
+               "linked " nil ".wat"
+               "(module (import \"source\" \"memory\" (memory 1))
+                  (func (export \"read\") (result i32) (i32.load8_u (i32.const 0))))"))
+        (exec-path nil))
+    (unwind-protect
+        (wasm-let* ((source (wasm-test--path "core.wat"))
+                    (reader file (list (cons "source" source))))
+          (wasm-unload source)
+          (should (= ?a (wasm-call reader "read"))))
+      (delete-file file))))
+
+(ert-deftest wasm-test-wat-limits ()
+  (let ((file (wasm-test--path "core.wat")))
+    (let ((wasm-runtime-memory-pages 0))
+      (should-error (wasm-load file) :type 'wasm-runtime-error :exclude-subtypes t))
+    ;; A positive timeout below one nanosecond gives an immediate deadline.
+    (let ((wasm-runtime-timeout 1e-10))
+      (should-error (wasm-load file) :type 'wasm-runtime-timeout))))
+
+(ert-deftest wasm-test-wat-format ()
+  (let ((file (make-temp-file "module " nil ".wat")))
+    (unwind-protect
+        (progn
+          ;; A binary remains loadable regardless of its filename.
+          (copy-file wasm-test--file file t)
+          (wasm-let ((core file))
+            (should (= 0 (wasm-call core "get")))
+            (with-temp-file file (insert "(module (func"))
+            (let ((before (wasm--native-live-cores))
+                  (err (should-error (wasm-load file) :type 'wasm-runtime-error
+                                     :exclude-subtypes t)))
+              (should (string-match-p "1:14" (error-message-string err)))
+              (should (= before (wasm--native-live-cores))))))
+      (delete-file file))))
 
 (defun wasm-test--abandon (baseline)
   "Leave an unclosed instance for collection."

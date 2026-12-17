@@ -15,6 +15,7 @@ when all its checks pass.
 * DONE 2. Extend the native interface
 
 - [X] Track the [[file:../test/README.org][pinned suite results]] by source line and error category.
+- [X] Load local WebAssembly text in memory through the same API as binaries.
 - [X] Expose multi-value results, floating-point bit patterns and references.
 - [X] Resolve explicitly supplied memory imports and verify their lifetimes.
 - [X] Allow the growth tests to request more than 256 pages explicitly.

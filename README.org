@@ -2,9 +2,11 @@
 
 Run trusted WebAssembly modules inside Emacs with Wasmtime. This walkthrough
 loads a counter, passes it binary data, then links a second module to its
-memory. The first examples use compiled modules from this repository.
+memory. You can ship a =.wat= text file alongside your Lisp package or
+use a compiled =.wasm= binary. Both load through the same API.
 
-New to =.wat= files? [[file:docs/wat.org][Write a WebAssembly function and call it from Emacs]].
+The [[file:docs/wat.org][WAT guide]] also shows how to assemble and inspect a binary with
+WABT. The examples below run without WABT.
 
 * Build and install
 
@@ -17,7 +19,8 @@ git clone https://github.com/rails-to-cosmos/wasm-runtime.git
 cd wasm-runtime
 #+end_src
 
-Download the [[https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.0][Wasmtime 51.0.0 C API]] for your OS and CPU. Extract it so
+Download the [[https://github.com/bytecodealliance/wasmtime/releases/tag/v51.0.0][Wasmtime 51.0.0 C API]] for your OS and CPU.
+Use the full SDK with WAT support. Extract it so
 =wasmtime/include/wasmtime.h= and =wasmtime/lib/libwasmtime.a= exist in
 the checkout. Alternatively, set =WASMTIME_DIR= to the absolute path of
 the extracted SDK. If Make cannot find =emacs-module.h=, set
@@ -63,12 +66,22 @@ the current value.
 #+begin_src emacs-lisp
 (require 'wasm-runtime)
 
-(wasm-let ((counter "test/core.wasm"))
+(wasm-let ((counter "test/core.wat"))
   (list (wasm-call counter "add" 40)
         (wasm-call counter "add" 2)
         (wasm-call counter "get")))
 ;; => (nil nil 42)
 #+end_src
+
+=wasm-load= converts a local =.wat= file to binary in memory on each
+load. Edit the text and evaluate the form again to use the new code.
+No helper runs and no =.wasm= file is written. Existing instances keep
+their loaded code. Binary modules load directly regardless of filename.
+
+On the test Mac, loading, calling and unloading this counter took a
+[[file:docs/perf/wat-load.org][median of 750.16 µs from text and 708.47 µs from binary]]. Text added
+41.69 µs (5.88%). To pay that cost once, keep repeated calls inside
+the same =wasm-let= form.
 
 Use =wasm-let= for independent instances. Loading the same file twice
 gives each instance its own globals and memory.
@@ -118,12 +131,7 @@ the checkout.
     (i32.store8 (i32.const 0) (local.get 0))))
 #+end_src
 
-Compile it with [[https://github.com/WebAssembly/wabt][WABT]] in the same directory.
-
-#+begin_src sh
-wat2wasm writer.wat -o writer.wasm
-#+end_src
-
+Load the writer directly from its text file alongside the binary counter.
 Use =wasm-let*= when a binding needs an earlier handle. The imports
 alist maps the name =source= in the writer to the counter. Wasmtime
 checks the exported memory's type and limits. Passing the integer
@@ -131,7 +139,7 @@ arguments =0 6= reads six bytes at address zero directly.
 
 #+begin_src emacs-lisp
 (wasm-let* ((counter "test/core.wasm")
-            (writer "writer.wasm" (list (cons "source" counter))))
+            (writer "writer.wat" (list (cons "source" counter))))
   (list (wasm-call counter "count_byte" 0 6 ?a)
         (wasm-call writer "write" ?z)
         (wasm-call counter "count_byte" 0 6 ?a)))
@@ -192,8 +200,10 @@ until the runtime interrupts it. Load a fresh instance to try again.
 
 * Module constraints and errors
 
-- Load a local core binary up to 16 MiB. Wasmtime validates it and runs
-  any start function. One named memory is the only supported import.
+- Use the lowercase =.wat= suffix for WebAssembly text. The input file and
+  the resulting binary each have a 16 MiB limit. Syntax errors signal
+  =wasm-runtime-error=. Wasmtime validates the binary and runs any
+  start function. One named memory is the only supported import.
   Guest GC objects and typed or non-nullable references are outside the
   Lisp interface.
 - =wasm-runtime-memory-pages= caps a new store's memory. It defaults to
@@ -203,8 +213,8 @@ until the runtime interrupts it. Load a fresh instance to try again.
   an instance slot while another handle keeps the store open.
 - Each load or call has 10 million fuel units and a deadline of
   =wasm-runtime-timeout= seconds (default 5). The watchdog covers guest
-  execution, including start. Synchronous compilation checks the deadline
-  on return.
+  execution, including start. Text conversion and compilation run
+  synchronously and count toward the deadline.
 - Ordinary traps signal =wasm-runtime-error= and retain state changes.
   Fuel or deadline exhaustion signals =wasm-runtime-timeout= and closes
   the affected core. Linked cores stay usable and retain any writes to

@@ -24,10 +24,21 @@ the same ABI check.
 
 ## Loading and sharing memory
 
-`wasm-load` reads and compiles a local binary. Explicit traps keep
-Wasmtime from installing signal handlers in Emacs. Wasmtime validates
-the module and runs any start function. The deadline covers file I/O and
-compilation, with a check after synchronous compilation returns.
+`wasm-load` reads up to 16 MiB from a local file. The WebAssembly
+binary signature takes precedence over the filename. For text with a
+lowercase `.wat` suffix, the native module calls Wasmtime's
+`wasmtime_wat2wasm` once per load. It checks the resulting binary
+against the same size limit before compilation. A syntax error signals
+`wasm-runtime-error` before an instance is created. No temporary file
+or external tool is involved.
+
+Both paths feed the same binary to validation and instantiation.
+For example, the [memory writer](../../README.org) uses its converted
+bytes again when compiled for the counter's engine. The loader releases
+the converted bytes after the load attempt, including on failure.
+Explicit traps keep Wasmtime from installing signal handlers in Emacs.
+The deadline includes file I/O, text conversion and compilation.
+Guest execution, including a start function, uses the store's watchdog.
 
 When a module declares a memory import, the native module looks up its
 module name in the supplied alist and resolves the named memory export.

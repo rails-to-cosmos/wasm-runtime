@@ -2,6 +2,13 @@
 
 * Unreleased
 
+* 0.7.0.0.20261217.0
+
+** Added
+
+- =wasm-load=, =wasm-let= and =wasm-let*= accept local =.wat= files.
+  Wasmtime converts the text in memory without an external assembler.
+
 * 0.6.0.0.20261217.1
 
 ** Added

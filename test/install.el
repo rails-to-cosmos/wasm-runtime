@@ -84,6 +84,8 @@
         (load (locate-library "wasm-runtime") nil t)
         (wasm-let ((core "test/spec/i32.0.wasm"))
           (should (= 42 (wasm-call core "add" 20 22))))
+        (wasm-let ((core "test/core.wat"))
+          (should (= 3 (wasm-call core "count_byte" 0 6 ?a))))
         ;; An upgraded wrapper must never silently call the already loaded module.
         (let ((wasm--expected-module-abi (1+ wasm--expected-module-abi)))
           (wasm-test--diagnostic "restart"))

@@ -1,6 +1,6 @@
 ;;; wasm-runtime.el --- Run WebAssembly in Wasmtime -*- lexical-binding: t -*-
 
-;; Version: 0.6.0.0.20261217.1
+;; Version: 0.7.0.0.20261217.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 
@@ -141,6 +141,7 @@ A linked instance inherits its provider's store limit."
 
 (defun wasm-load (file &optional imports)
   "Load local WebAssembly FILE and return a stateful instance.
+FILE can be a binary module or a .wat text module assembled in memory.
 IMPORTS is an alist mapping module name strings to live core handles.
 The module can import one named memory export from a supplied core."
   (unless (and (integerp wasm-runtime-memory-pages)
@@ -154,7 +155,7 @@ The module can import one named memory export from a supplied core."
         (bindings (vconcat (cl-loop for (name . core) in imports
                                     append (list name core)))))
     (when (or (file-remote-p path) (not (file-regular-p path)))
-      (signal 'wasm-runtime-error '("Expected a local WebAssembly binary file")))
+      (signal 'wasm-runtime-error '("Expected a local WebAssembly file")))
     (wasm--ensure-module)
     (wasm--native-load path (wasm--timeout) wasm-runtime-memory-pages bindings)))
 

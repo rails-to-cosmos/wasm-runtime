@@ -1,6 +1,6 @@
 #+title: wasm-runtime documentation
 
-- [[file:../README.org][Setup, API and example]]
+- [[file:../README.org][Setup and runnable WAT and binary examples]]
 - [[file:wat.org][Reading and writing WebAssembly text from Emacs]]
 - [[file:system-design/2026-12-16-wasm-runtime-system-design.md][System design]]
 - [[file:roadmap.org][Milestones]]
