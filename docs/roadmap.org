@@ -34,8 +34,11 @@ default. The report lists 928 excluded commands separately.
 Verified on macOS arm64, Linux arm64 and [[https://github.com/rails-to-cosmos/wasm-runtime/actions/runs/49918346134][Windows x86-64]].
 See the [[file:releases.org][distribution checks]] and [[file:perf/distribution.org][first-call measurements]].
 
-* TODO 4. Evaluate Org Glance log replay
+* DONE 4. Evaluate Org Glance log replay
 
-- [ ] Define how the guest returns record indices.
-- [ ] Match Lisp replay order, tombstones, counts and maximum sequence across batches.
-- [ ] Measure complete replay time and memory use, including data transfer, before choosing a backend.
+- [X] Define how the guest returns record indices.
+- [X] Match Lisp replay order, tombstones, counts and maximum sequence across batches.
+- [X] Measure complete replay time and memory use, including data transfer, before choosing a backend.
+
+Keep replay in Lisp. The test guest matched replay state and increased time
+and peak memory on all four workloads. See the [[file:perf/replay.org][findings and raw samples]].

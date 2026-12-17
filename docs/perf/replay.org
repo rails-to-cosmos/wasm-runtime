@@ -1,0 +1,211 @@
+#+title: Org Glance log replay experiment, 17 December 2026
+
+The test guest passed replay parity. Both guest modes took longer and
+used more memory than Lisp on all four synthetic workloads. Keep replay
+in Lisp for this experiment’s outcome.
+
+* Method
+
+The [[file:replay-baseline.py][driver]] writes synthetic logs of 256 and 8,192 records. For each size it uses
+either one ID per record or a cycle of 16 distinct hot IDs. Each workload has
+20 pairs of alternating full replay and decode-and-count scans. A fresh
+Emacs 31.2 process runs each sample on an Apple M3 Pro with macOS 27.0.1
+arm64. The driver byte-compiles the pinned Org Glance storage and graph
+files and the [[file:replay-baseline.el][worker]] in a temporary directory.
+
+Scan time starts after Emacs startup, graph construction and a pre-scan
+garbage collection. It includes segment discovery, file reads, decoding
+and any garbage collection during the scan. The full mode also builds
+and returns the replay state. The decoded count or state is checked after
+the timed call. Process wall time includes startup and teardown, and
+=/usr/bin/time -l= records peak process RSS. Fixtures are generated before
+sampling, so the file reads can benefit from the OS cache. These synthetic
+workloads leave live log behavior unmeasured.
+
+Every cell below gives median / nearest-rank p95. Wall includes process
+launch and collection. RSS is in MiB.
+
+* First round
+
+| Records | IDs  | Mode   | Scan (ms)       | Wall (ms)       | RSS (MiB)       |
+|---------+------+--------+-----------------+-----------------+-----------------|
+|     256 |  256 | Full   | 0.8665 / 0.9030 | 407.12 / 418.08 | 64.000 / 64.469 |
+|     256 |  256 | Decode | 0.8125 / 0.9440 | 407.04 / 420.34 | 64.000 / 64.063 |
+|     256 |   16 | Full   | 0.8460 / 0.9630 | 408.91 / 420.61 | 64.008 / 64.531 |
+|     256 |   16 | Decode | 0.8090 / 0.9010 | 406.29 / 411.60 | 63.984 / 64.516 |
+|   8,192 | 8192 | Full   | 9.0280 / 9.5560 | 416.26 / 428.44 | 67.336 / 67.734 |
+|   8,192 | 8192 | Decode | 7.2230 / 7.4940 | 414.78 / 424.47 | 67.172 / 67.688 |
+|   8,192 |   16 | Full   | 8.3585 / 8.4970 | 413.52 / 417.98 | 67.203 / 67.688 |
+|   8,192 |   16 | Decode | 7.2465 / 7.4210 | 412.97 / 420.18 | 67.156 / 67.672 |
+
+| Records | IDs  | Paired median (ms) | MAD (ms) | Sixth (ms) | Full first (ms) | Decode first (ms) |
+|---------+------+--------------------+----------+------------+-----------------+-------------------|
+|     256 |  256 |             0.0530 |   0.0270 |     0.0240 |          0.0600 |            0.0415 |
+|     256 |   16 |             0.0365 |   0.0340 |     0.0030 |          0.0320 |            0.0505 |
+|   8,192 | 8192 |             1.8135 |   0.0930 |     1.7110 |          1.8260 |            1.8125 |
+|   8,192 |   16 |             1.0915 |   0.0730 |     1.0820 |          1.1580 |            1.0880 |
+
+The paired columns use full scan time minus decode-and-count scan time.
+MAD is the median absolute deviation. Sixth is the sixth smallest paired
+difference. The last two columns give medians by pair order. The first
+round met the [[file:../reports/2026-12-17-replay.md][pre-measurement criterion]] on all four workloads. The small
+update-heavy workload was borderline. [[file:replay-baseline.csv][Raw samples]]
+
+* Repeat
+
+| Records | IDs  | Mode   | Scan (ms)       | Wall (ms)       | RSS (MiB)       |
+|---------+------+--------+-----------------+-----------------+-----------------|
+|     256 |  256 | Full   | 0.8650 / 0.9920 | 407.32 / 418.86 | 63.992 / 64.469 |
+|     256 |  256 | Decode | 0.8235 / 0.9050 | 408.22 / 418.19 | 63.992 / 64.469 |
+|     256 |   16 | Full   | 0.8425 / 0.9130 | 407.38 / 416.73 | 64.016 / 64.469 |
+|     256 |   16 | Decode | 0.8120 / 0.9130 | 406.34 / 421.85 | 64.016 / 64.484 |
+|   8,192 | 8192 | Full   | 9.0820 / 9.2610 | 415.05 / 422.55 | 67.305 / 67.859 |
+|   8,192 | 8192 | Decode | 7.2840 / 7.4280 | 414.47 / 420.11 | 67.164 / 67.719 |
+|   8,192 |   16 | Full   | 8.3020 / 8.4540 | 413.71 / 418.64 | 67.164 / 67.688 |
+|   8,192 |   16 | Decode | 7.2800 / 7.4510 | 412.62 / 417.81 | 67.188 / 67.563 |
+
+| Records | IDs  | Paired median (ms) | MAD (ms) | Sixth (ms) | Full first (ms) | Decode first (ms) |
+|---------+------+--------------------+----------+------------+-----------------+-------------------|
+|     256 |  256 |             0.0360 |   0.0250 |     0.0230 |          0.0545 |            0.0290 |
+|     256 |   16 |             0.0285 |   0.0155 |     0.0130 |          0.0190 |            0.0390 |
+|   8,192 | 8192 |             1.7755 |   0.0810 |     1.7010 |          1.8120 |            1.7700 |
+|   8,192 |   16 |             1.0135 |   0.0350 |     0.9820 |          1.0080 |            1.0225 |
+
+All four workloads met the pre-measurement criterion again. At 8,192
+records, the median paired cost was 1.78–1.81 ms for unique IDs and
+1.01–1.09 ms for 16 hot IDs, about 20% and 12–13% of median full scan
+time respectively. These measurements clear the gate for a test-only guest
+comparison that includes packing, transfer and reconstruction. The peak
+RSS measurements cover the whole Emacs process and include startup.
+[[file:replay-repeat.csv][Raw repeat samples]]
+
+* Guest comparison
+
+The guest phase ran 20 triples per workload at batch size 1,024 on the
+same macOS arm64 host. Rotating and reversing the modes exercised all
+six run orders. Each sample used a fresh process. The guest scan includes
+the same file reads and decoding as Lisp, plus record retention, the
+host’s validation hash table, packing, transfer, reduction, result pages
+and reconstruction. Cold also includes load and scoped unload. Reused
+primes the instance on a separate two-record fixture, resets it inside the
+timed scan and unloads after timing. Whole-process wall and RSS include
+the reused setup and cleanup. Full Lisp timings shifted between phases,
+so deltas use the full Lisp run in the same triple. [[file:replay-guest.csv][Raw guest comparison samples]]
+
+| Records | IDs  | Mode   | Scan (ms)         | Wall (ms)       | RSS (MiB)       | Paired scan delta (ms) |
+|---------+------+--------+-------------------+-----------------+-----------------+------------------------|
+|     256 |  256 | Full   |   0.6995 / 0.7420 | 404.75 / 419.26 | 63.859 / 63.938 |                        |
+|     256 |  256 | Cold   |   8.9315 / 9.8960 | 413.28 / 434.40 | 73.461 / 73.641 |    +8.2500 / +9.1650 |
+|     256 |  256 | Reused |   0.8855 / 0.9140 | 416.47 / 425.61 | 73.797 / 73.891 |    +0.1890 / +0.2330 |
+|     256 |   16 | Full   |   0.6905 / 0.7200 | 404.48 / 412.01 | 63.867 / 63.906 |                        |
+|     256 |   16 | Cold   |   8.7590 / 9.0230 | 412.35 / 419.05 | 73.469 / 73.641 |    +8.0770 / +8.3290 |
+|     256 |   16 | Reused |   0.7735 / 0.8430 | 413.96 / 418.86 | 73.805 / 74.016 |    +0.0830 / +0.1570 |
+|   8,192 | 8192 | Full   |   8.8005 / 9.0830 | 412.34 / 423.75 | 67.180 / 67.250 |                        |
+|   8,192 | 8192 | Cold   | 22.1680 / 22.4940 | 428.37 / 436.55 | 79.344 / 79.578 |  +13.4300 / +13.7370 |
+|   8,192 | 8192 | Reused | 13.9820 / 14.2370 | 427.85 / 434.35 | 79.602 / 79.750 |    +5.1870 / +5.5510 |
+|   8,192 |   16 | Full   |   8.0425 / 8.3070 | 412.42 / 419.37 | 66.977 / 67.063 |                        |
+|   8,192 |   16 | Cold   | 18.0950 / 18.4440 | 426.24 / 431.76 | 77.875 / 78.094 |  +10.0315 / +10.3720 |
+|   8,192 |   16 | Reused |  9.9145 / 10.0960 | 427.08 / 445.31 | 77.883 / 78.188 |    +1.8460 / +2.0920 |
+
+All 160 guest scan times exceeded their paired Lisp scan times. Guest
+scan p95 rose in every workload and median peak RSS increased by 9.60 to
+12.42 MiB. Keep the existing Lisp reducer. These results apply to the
+bounded guest and synthetic inputs measured here. Linux arm64 verified
+parity and smoke execution. [[file:../reports/2026-12-17-replay.md][Experiment receipt]]
+
+* Reproduce
+
+Run from the wasm-runtime checkout. Adjust the dependency directory paths
+if needed. The input archive is Org Glance
+=10de14cfc9d3c5d1cb36e43460896531c382a42e=.
+
+#+begin_src bash
+replay_glance=$(mktemp -d)
+git -C /path/to/org-glance archive 10de14cfc9d3c5d1cb36e43460896531c382a42e |
+  tar -xf - -C "$replay_glance"
+replay=(python3 docs/perf/replay-baseline.py "$replay_glance"
+  --dep ~/.emacs.d/elpa/dash-20260221.1346
+  --dep ~/.emacs.d/elpa/f-20241003.1131
+  --dep ~/.emacs.d/elpa/s-20260522.135
+  --dep ~/.emacs.d/elpa/aes-20261117.2333)
+"${replay[@]}" > replay-samples.csv
+#+end_src
+
+For the guest phase, set =WASI_SDK= to the WASI SDK 35.0 directory and
+=WASMTIME_DIR= to the Wasmtime 51 installation. Build the runtime and
+the freestanding guest from the same checkout, then use the driver array
+above in the same Bash session.
+
+#+begin_src bash
+make native WASMTIME_DIR="$WASMTIME_DIR"
+"$WASI_SDK/bin/wasm32-wasip1-clang" -O3 -Wall -Wextra -Werror \
+  -fno-builtin -nostdlib -Wl,--no-entry -Wl,--export=replay_page \
+  docs/perf/replay-guest.c docs/perf/replay-page.s -o replay-guest.wasm
+shasum -a 256 replay-guest.wasm
+"${replay[@]}" --guest replay-guest.wasm --check-guest
+"${replay[@]}" --guest replay-guest.wasm > replay-guest-samples.csv
+#+end_src
+
+The benchmark guest binary SHA-256 is
+=2a7cc3c023622f973a71c2aab79311e648d8041f61c0b6861bc206a171665943=.
+
+The first baseline round used these SHA-256 digests.
+
+- Python driver :: =836e000ad9113f5208a530a71ef891374c8b0b7fa4d3dd373b5230e1c849e4ef=
+- Emacs worker :: =dca8a0f187193fbb125d3d477179f83f71aab05f0baf6d429a12c69ad9ebd21b=
+
+The repeat used Python driver
+=6ec44c37cb8a7fc6779e28dbd2b1ff5f15affe764cf53006c1b60032c25a0c5c= and the same worker.
+The driver edits clarified the fixture description and deduplicated the
+compilation and sample-order lists. Both revisions use the same source
+files, commands, fixtures and pair order. These digests predate the guest
+extension. Full mode still invokes the same pinned Lisp scan and reducer.
+
+Summarize the archived runs with the following command.
+
+#+begin_src sh
+python3 - docs/perf/replay-baseline.csv docs/perf/replay-repeat.csv docs/perf/replay-guest.csv <<'PY'
+import csv
+import math
+import sys
+from collections import defaultdict
+from statistics import median
+
+def summary(values):
+    p95 = sorted(values)[math.ceil(0.95 * len(values)) - 1]
+    return median(values), p95
+
+for path in sys.argv[1:]:
+    print(path)
+    workloads = defaultdict(lambda: defaultdict(dict))
+    with open(path, newline="") as stream:
+        for row in csv.DictReader(stream):
+            key = row["records"], row["distinct_ids"]
+            workloads[key][int(row["pair"])][row["mode"]] = row
+    for key, pairs in workloads.items():
+        print(*key)
+        modes = next(iter(pairs.values()))
+        for mode in modes:
+            rows = [pair[mode] for pair in pairs.values()]
+            print(mode, *(summary([float(row[field]) / scale for row in rows])
+                          for field, scale in (("scan_ms", 1), ("process_ms", 1),
+                                               ("peak_rss_bytes", 2**20))))
+        if "decode" not in modes:
+            for mode in ("cold", "reused"):
+                deltas = [float(pair[mode]["scan_ms"]) - float(pair["full"]["scan_ms"])
+                          for pair in pairs.values()]
+                print(mode, "paired delta median and p95", summary(deltas),
+                      "slower", sum(delta > 0 for delta in deltas))
+            continue
+        differences = {
+            index: float(pair["full"]["scan_ms"]) - float(pair["decode"]["scan_ms"])
+            for index, pair in pairs.items()
+        }
+        center = median(differences.values())
+        print("paired median, MAD, sixth, full first, decode first",
+              center, median(abs(value - center) for value in differences.values()),
+              sorted(differences.values())[5],
+              median(value for index, value in differences.items() if index % 2),
+              median(value for index, value in differences.items() if not index % 2))
+PY
+#+end_src

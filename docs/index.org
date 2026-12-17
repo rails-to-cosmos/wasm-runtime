@@ -3,6 +3,7 @@
 - [[file:../README.org][Setup and runnable WAT and binary examples]]
 - [[file:wat.org][Reading and writing WebAssembly text from Emacs]]
 - [[file:system-design/2026-12-16-wasm-runtime-system-design.md][System design]]
+- [[file:system-design/2026-12-17-replay-system-design.md][Org Glance replay benchmark design]]
 - [[file:roadmap.org][Milestones]]
 - [[file:releases.org][Versioning and releases]]
 - [[file:../CHANGELOG.org][Changelog]]
