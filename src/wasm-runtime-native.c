@@ -21,10 +21,13 @@ __declspec(dllexport) int emacs_module_init(struct emacs_runtime*);
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+// bcrypt.h uses Windows types declared by windows.h.
+#include <bcrypt.h>
 #define WASM_MODULE_EXPORT __declspec(dllexport)
 #else
 #include <errno.h>
 #include <pthread.h>
+#include <sys/random.h>
 #define WASM_MODULE_EXPORT
 #endif
 
@@ -84,6 +87,7 @@ typedef struct {
 typedef struct {
   Store* owner;
   wasmtime_instance_t instance;
+  void* initializer;
   size_t handles;
 } Core;
 
@@ -539,6 +543,30 @@ static Core* ResolveMemoryImport(emacs_env* env, emacs_value bindings,
   return provider;
 }
 
+static bool InitializeStore(Store* owner, int64_t pages, Failure* problem) {
+  owner->store = wasmtime_store_new(owner->engine, NULL, NULL);
+  if (!owner->store || !StartWatchdog(&owner->timer, owner->engine)) {
+    SetFailure(problem, "Unable to create Wasmtime store or watchdog");
+    return false;
+  }
+  owner->context = wasmtime_store_context(owner->store);
+  owner->memory_limit = (size_t)pages * 65536;
+  wasmtime_store_limiter(owner->store, (int64_t)owner->memory_limit, 65536, 64,
+                         16, 1);
+  return true;
+}
+
+static bool InstantiateModule(Core* guest, wasmtime_module_t* module,
+                              const wasmtime_extern_t* imports, size_t count,
+                              Failure* problem) {
+  wasm_trap_t* trap = NULL;
+  wasmtime_error_t* error = wasmtime_instance_new(
+      guest->owner->context, module, imports, count, &guest->instance, &trap);
+  if (!error && !trap) return true;
+  CaptureFailure(problem, error, trap);
+  return false;
+}
+
 static bool Instantiate(emacs_env* env, Core* guest, const uint8_t* bytes,
                         size_t size, struct timespec until, int64_t pages,
                         emacs_value bindings, Failure* problem) {
@@ -573,25 +601,13 @@ static bool Instantiate(emacs_env* env, Core* guest, const uint8_t* bytes,
     // Wasmtime requires the module and its imports to use the store's engine.
     module = CompileModule(owner, bytes, size, problem);
     if (!module) goto cleanup;
-  } else {
-    owner->store = wasmtime_store_new(owner->engine, NULL, NULL);
-    if (!owner->store || !StartWatchdog(&owner->timer, owner->engine)) {
-      SetFailure(problem, "Unable to create Wasmtime store or watchdog");
-      goto cleanup;
-    }
-    owner->context = wasmtime_store_context(owner->store);
-    owner->memory_limit = (size_t)pages * 65536;
-    wasmtime_store_limiter(owner->store, (int64_t)owner->memory_limit, 65536,
-                           64, 16, 1);
+  } else if (!InitializeStore(owner, pages, problem)) {
+    goto cleanup;
   }
 
   if (BeginExecution(owner, until, problem)) {
-    wasm_trap_t* trap = NULL;
-    wasmtime_error_t* error =
-        wasmtime_instance_new(owner->context, module, count ? &memory : NULL,
-                              count, &guest->instance, &trap);
-    ok = !error && !trap;
-    if (!ok) CaptureFailure(problem, error, trap);
+    ok = InstantiateModule(guest, module, count ? &memory : NULL, count,
+                           problem);
     ok = EndExecution(owner, until, ok, problem);
   }
 
@@ -629,10 +645,11 @@ static bool InstantiateInput(emacs_env* env, Core* guest, const uint8_t* bytes,
   return ok;
 }
 
-static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
-                            void* data) {
-  (void)nargs;
-  (void)data;
+static bool InstantiateReactor(Core* guest, const uint8_t* bytes, size_t size,
+                               struct timespec until, int64_t pages,
+                               Failure* problem);
+
+static emacs_value LoadInput(emacs_env* env, emacs_value* args, bool reactor) {
   struct timespec until;
   if (!TimeoutValue(env, args[1], &until)) return NULL;
   intmax_t pages = env->extract_integer(env, args[2]);
@@ -656,8 +673,10 @@ static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   }
   guest->handles = 1;
   Failure problem = {0};
-  bool ok = InstantiateInput(env, guest, bytes, size, wat, until, pages,
-                             args[3], &problem);
+  bool ok = reactor
+                ? InstantiateReactor(guest, bytes, size, until, pages, &problem)
+                : InstantiateInput(env, guest, bytes, size, wat, until, pages,
+                                   args[3], &problem);
   free(bytes);
   if (!ok) {
     FinalizeCore(guest);
@@ -671,6 +690,20 @@ static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   return handle;
 }
 
+static emacs_value LoadCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
+                            void* data) {
+  (void)nargs;
+  (void)data;
+  return LoadInput(env, args, false);
+}
+
+static emacs_value LoadReactor(emacs_env* env, ptrdiff_t nargs,
+                               emacs_value* args, void* data) {
+  (void)nargs;
+  (void)data;
+  return LoadInput(env, args, true);
+}
+
 static bool GetFunction(Core* guest, const char* name, size_t length,
                         wasmtime_func_t* function) {
   wasmtime_extern_t item;
@@ -682,15 +715,21 @@ static bool GetFunction(Core* guest, const char* name, size_t length,
 }
 
 static bool GetMemory(Core* guest, wasmtime_memory_t* memory) {
+  wasmtime_context_t* context = guest->owner->context;
   wasmtime_extern_t item;
-  if (!GetExport(guest, "memory", 6, WASMTIME_EXTERN_MEMORY, &item))
+  if (!wasmtime_instance_export_get(context, &guest->instance, "memory", 6,
+                                    &item))
+    return memory == NULL;
+  if (item.kind != WASMTIME_EXTERN_MEMORY) {
+    wasmtime_extern_delete(&item);
     return false;
-  *memory = item.of.memory;
-  wasmtime_extern_delete(&item);
-  wasm_memorytype_t* type = wasmtime_memory_type(guest->owner->context, memory);
+  }
+  wasm_memorytype_t* type = wasmtime_memory_type(context, &item.of.memory);
   bool supported =
       !wasmtime_memorytype_is64(type) && !wasmtime_memorytype_isshared(type);
   wasm_memorytype_delete(type);
+  if (supported && memory) *memory = item.of.memory;
+  wasmtime_extern_delete(&item);
   return supported;
 }
 
@@ -709,6 +748,12 @@ static bool Run(Core* guest, const wasmtime_func_t* function,
     return false;
   }
   return true;
+}
+
+static bool IsInitializer(Core* guest, const wasmtime_func_t* function) {
+  return guest->initializer &&
+         guest->initializer ==
+             wasmtime_func_to_raw(guest->owner->context, function);
 }
 
 typedef struct {
@@ -745,6 +790,302 @@ static wasmtime_valkind_t ValueKind(const wasm_valtype_t* type) {
   return kind;
 }
 
+enum {
+  WASI_SUCCESS = 0,
+  WASI_BADF = 8,
+  WASI_FAULT = 21,
+  WASI_INVAL = 28,
+  WASI_IO = 29,
+  WASI_NOSYS = 52,
+  WASI_RANDOM_LIMIT = 65536,
+};
+
+typedef enum {
+  WASI_EMPTY,
+  WASI_EMPTY_SIZES,
+  WASI_CLOCK,
+  WASI_RANDOM,
+  WASI_WRITE,
+  WASI_POLL,
+  WASI_EXIT,
+} WasiOperation;
+
+typedef struct {
+  const char* name;
+  const char* parameters;
+  WasiOperation operation;
+} WasiImport;
+
+static const WasiImport wasi_imports[] = {
+    {"args_get", "ii", WASI_EMPTY},
+    {"args_sizes_get", "ii", WASI_EMPTY_SIZES},
+    {"clock_time_get", "iIi", WASI_CLOCK},
+    {"environ_get", "ii", WASI_EMPTY},
+    {"environ_sizes_get", "ii", WASI_EMPTY_SIZES},
+    {"fd_write", "iiii", WASI_WRITE},
+    {"poll_oneoff", "iiii", WASI_POLL},
+    {"proc_exit", "i", WASI_EXIT},
+    {"random_get", "ii", WASI_RANDOM},
+    {"sched_yield", "", WASI_EMPTY},
+};
+
+static bool NameIs(const wasm_name_t* name, const char* expected) {
+  size_t size = strlen(expected);
+  return size == name->size && memcmp(name->data, expected, size) == 0;
+}
+
+// The module is validated before scanning section IDs and lengths.
+static bool HasStartSection(const uint8_t* bytes, size_t size) {
+  for (size_t pos = 8; pos < size;) {
+    if (bytes[pos++] == 8) return true;
+    uint32_t length = 0;
+    for (unsigned shift = 0; shift <= 28; shift += 7) {
+      uint8_t part = bytes[pos++];
+      length |= (uint32_t)(part & 0x7f) << shift;
+      if (!(part & 0x80)) break;
+    }
+    pos += length;
+  }
+  return false;
+}
+
+static uint8_t* WasiMemory(wasmtime_caller_t* caller, uint32_t offset,
+                           size_t length) {
+  wasmtime_extern_t item;
+  if (!wasmtime_caller_export_get(caller, "memory", 6, &item)) return NULL;
+  uint8_t* data = NULL;
+  if (item.kind == WASMTIME_EXTERN_MEMORY) {
+    wasmtime_context_t* context = wasmtime_caller_context(caller);
+    size_t size = wasmtime_memory_data_size(context, &item.of.memory);
+    if (length <= size && offset <= size - length)
+      data = wasmtime_memory_data(context, &item.of.memory) + offset;
+  }
+  wasmtime_extern_delete(&item);
+  return data;
+}
+
+static int32_t WasiEmptySizes(wasmtime_caller_t* caller,
+                              const wasmtime_val_t* args) {
+  uint8_t* count = WasiMemory(caller, (uint32_t)args[0].of.i32, 4);
+  uint8_t* length = WasiMemory(caller, (uint32_t)args[1].of.i32, 4);
+  if (!count || !length) return WASI_FAULT;
+  memset(count, 0, 4);
+  memset(length, 0, 4);
+  return WASI_SUCCESS;
+}
+
+static int32_t WasiClock(wasmtime_caller_t* caller,
+                         const wasmtime_val_t* args) {
+  struct timespec now;
+  switch (args[0].of.i32) {
+    case 0:
+      if (!timespec_get(&now, TIME_UTC)) return WASI_IO;
+      break;
+    case 1:
+      now = MonotonicNow();
+      break;
+    default:
+      return WASI_INVAL;
+  }
+  uint8_t* out = WasiMemory(caller, (uint32_t)args[2].of.i32, 8);
+  if (!out) return WASI_FAULT;
+  uint64_t nanos =
+      (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+  for (size_t i = 0; i < 8; i++) out[i] = (uint8_t)(nanos >> (8 * i));
+  return WASI_SUCCESS;
+}
+
+static bool FillRandom(uint8_t* out, size_t length) {
+#ifdef _WIN32
+  return BCryptGenRandom(NULL, out, (ULONG)length,
+                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#elif defined(__APPLE__)
+  // getentropy accepts at most 256 bytes per call.
+  while (length) {
+    size_t count = length < 256 ? length : 256;
+    if (getentropy(out, count) != 0) return false;
+    out += count;
+    length -= count;
+  }
+  return true;
+#else
+  return getrandom(out, length, GRND_NONBLOCK) == (ssize_t)length;
+#endif
+}
+
+static wasm_trap_t* WasiCall(void* data, wasmtime_caller_t* caller,
+                             const wasmtime_val_t* args, size_t nargs,
+                             wasmtime_val_t* results, size_t nresults) {
+  (void)nargs;
+  (void)nresults;
+  const WasiImport* import = data;
+  int32_t result = WASI_SUCCESS;
+  switch (import->operation) {
+    case WASI_EMPTY:
+      break;
+    case WASI_EMPTY_SIZES:
+      result = WasiEmptySizes(caller, args);
+      break;
+    case WASI_CLOCK:
+      result = WasiClock(caller, args);
+      break;
+    case WASI_RANDOM: {
+      uint32_t length = (uint32_t)args[1].of.i32;
+      if (length > WASI_RANDOM_LIMIT) {
+        result = WASI_INVAL;
+        break;
+      }
+      if (!length) break;
+      uint8_t* out = WasiMemory(caller, (uint32_t)args[0].of.i32, length);
+      if (!out) {
+        result = WASI_FAULT;
+        break;
+      }
+      // Charge for guest-directed host work as well as Wasm instructions.
+      wasmtime_context_t* context = wasmtime_caller_context(caller);
+      uint64_t fuel;
+      wasmtime_error_t* error = wasmtime_context_get_fuel(context, &fuel);
+      if (!error && fuel >= length)
+        error = wasmtime_context_set_fuel(context, fuel - length);
+      if (error) {
+        wasmtime_error_delete(error);
+        result = WASI_IO;
+      } else if (fuel < length) {
+        return wasmtime_trap_new_code(WASMTIME_TRAP_CODE_OUT_OF_FUEL);
+      } else if (!FillRandom(out, length)) {
+        result = WASI_IO;
+      }
+      break;
+    }
+    case WASI_WRITE:
+      result = WASI_BADF;
+      break;
+    case WASI_POLL:
+      result = WASI_NOSYS;
+      break;
+    case WASI_EXIT: {
+      static const char message[] = "WASI proc_exit is unavailable in reactors";
+      return wasmtime_trap_new(message, sizeof(message) - 1);
+    }
+  }
+  results[0] = I32(result);
+  return NULL;
+}
+
+// Fixed host signatures use i for i32 and I for i64 parameters.
+static bool MatchType(const wasm_functype_t* type, const char* parameters,
+                      bool returns_i32) {
+  const wasm_valtype_vec_t* params = wasm_functype_params(type);
+  const wasm_valtype_vec_t* results = wasm_functype_results(type);
+  if (params->size != strlen(parameters) ||
+      results->size != (size_t)returns_i32 ||
+      (results->size && ValueKind(results->data[0]) != WASMTIME_I32))
+    return false;
+  for (size_t i = 0; i < params->size; i++) {
+    if (ValueKind(params->data[i]) !=
+        (parameters[i] == 'I' ? WASMTIME_I64 : WASMTIME_I32))
+      return false;
+  }
+  return true;
+}
+
+static bool ResolveWasiImport(Store* owner, const wasm_importtype_t* type,
+                              wasmtime_extern_t* result, Failure* problem) {
+  const wasm_functype_t* function =
+      wasm_externtype_as_functype_const(wasm_importtype_type(type));
+  if (function &&
+      NameIs(wasm_importtype_module(type), "wasi_snapshot_preview1")) {
+    for (size_t i = 0; i < sizeof(wasi_imports) / sizeof(*wasi_imports); i++) {
+      const WasiImport* import = &wasi_imports[i];
+      if (!NameIs(wasm_importtype_name(type), import->name)) continue;
+      if (!MatchType(function, import->parameters,
+                     import->operation != WASI_EXIT)) {
+        SetFailure(problem, "Invalid WASI Preview 1 import signature");
+        return false;
+      }
+      result->kind = WASMTIME_EXTERN_FUNC;
+      wasmtime_func_new(owner->context, function, WasiCall, (void*)import, NULL,
+                        &result->of.func);
+      return true;
+    }
+  }
+  SetFailure(problem, "Unsupported WASI Preview 1 reactor import");
+  return false;
+}
+
+static bool RunInitializer(Core* guest, Failure* problem) {
+  wasmtime_extern_t command;
+  if (wasmtime_instance_export_get(guest->owner->context, &guest->instance,
+                                   "_start", 6, &command)) {
+    wasmtime_extern_delete(&command);
+    SetFailure(problem, "Expected a reactor without a _start export");
+    return false;
+  }
+  wasmtime_func_t initializer;
+  if (!GetFunction(guest, "_initialize", 11, &initializer)) {
+    SetFailure(problem, "Expected an exported reactor _initialize function");
+    return false;
+  }
+  wasmtime_context_t* context = guest->owner->context;
+  wasm_functype_t* type = wasmtime_func_type(context, &initializer);
+  bool valid = MatchType(type, "", false);
+  wasm_functype_delete(type);
+  if (!valid) {
+    SetFailure(problem,
+               "Expected reactor _initialize with no arguments or results");
+    return false;
+  }
+  if (!GetMemory(guest, NULL)) {
+    SetFailure(problem, "Expected a non-shared 32-bit reactor memory");
+    return false;
+  }
+  if (!Run(guest, &initializer, NULL, 0, NULL, 0, problem)) return false;
+  guest->initializer = wasmtime_func_to_raw(context, &initializer);
+  return true;
+}
+
+static bool InstantiateReactor(Core* guest, const uint8_t* bytes, size_t size,
+                               struct timespec until, int64_t pages,
+                               Failure* problem) {
+  if (size < 8 || memcmp(bytes, "\0asm", 4) != 0) {
+    SetFailure(problem, "Expected a WebAssembly reactor binary");
+    return false;
+  }
+  Store* owner = NewStore(problem);
+  if (!owner) return false;
+  guest->owner = owner;
+  live_cores++;
+  wasmtime_module_t* module = CompileModule(owner, bytes, size, problem);
+  if (!module) return false;
+  bool ok = false;
+  if (HasStartSection(bytes, size)) {
+    SetFailure(problem, "A WebAssembly reactor cannot contain a start section");
+  } else if (InitializeStore(owner, pages, problem)) {
+    wasm_importtype_vec_t imports;
+    wasmtime_module_imports(module, &imports);
+    size_t count = imports.size;
+    wasmtime_extern_t* resolved =
+        count ? calloc(count, sizeof(*resolved)) : NULL;
+    if (count && !resolved) {
+      SetFailure(problem, "Unable to allocate WASI Preview 1 imports");
+    } else {
+      size_t i = 0;
+      while (i < count &&
+             ResolveWasiImport(owner, imports.data[i], &resolved[i], problem))
+        i++;
+      if (i == count && BeginExecution(owner, until, problem)) {
+        ok = InstantiateModule(guest, module, resolved, count, problem) &&
+             RunInitializer(guest, problem);
+        ok = EndExecution(owner, until, ok, problem);
+      }
+    }
+    free(resolved);
+    wasm_importtype_vec_delete(&imports);
+  }
+  wasmtime_module_delete(module);
+  return ok;
+}
+
 static bool ResolveBufferAbi(Core* guest, BufferAbi* abi) {
   if (!GetMemory(guest, &abi->memory) ||
       !GetFunction(guest, "og_alloc", 8, &abi->alloc) ||
@@ -754,15 +1095,7 @@ static bool ResolveBufferAbi(Core* guest, BufferAbi* abi) {
       wasmtime_func_type(guest->owner->context, &abi->alloc);
   wasm_functype_t* release =
       wasmtime_func_type(guest->owner->context, &abi->release);
-  const wasm_valtype_vec_t* ap = wasm_functype_params(alloc);
-  const wasm_valtype_vec_t* ar = wasm_functype_results(alloc);
-  const wasm_valtype_vec_t* rp = wasm_functype_params(release);
-  const wasm_valtype_vec_t* rr = wasm_functype_results(release);
-  bool ok = ap->size == 1 && ar->size == 1 && rp->size == 2 && rr->size == 0 &&
-            ValueKind(ap->data[0]) == WASMTIME_I32 &&
-            ValueKind(ar->data[0]) == WASMTIME_I32 &&
-            ValueKind(rp->data[0]) == WASMTIME_I32 &&
-            ValueKind(rp->data[1]) == WASMTIME_I32;
+  bool ok = MatchType(alloc, "i", true) && MatchType(release, "ii", false);
   wasm_functype_delete(alloc);
   wasm_functype_delete(release);
   return ok;
@@ -976,6 +1309,8 @@ static bool SupportedResults(const wasm_valtype_vec_t* results) {
 static emacs_value ExportFuncRef(emacs_env* env, Core* guest,
                                  wasmtime_func_t function) {
   if (wasmtime_funcref_is_null(&function)) return env->intern(env, "nil");
+  if (IsInitializer(guest, &function))
+    return Fail(env, "The reactor initializer is reserved for loading");
   FuncRef* reference = malloc(sizeof(*reference));
   if (!reference) return Fail(env, "Unable to allocate a function reference");
   *reference = (FuncRef){.origin = guest, .function = function};
@@ -1061,6 +1396,8 @@ static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   bool found = GetFunction(guest, name, (size_t)name_size - 1, &function);
   free(name);
   if (!found) return Fail(env, "No exported function with that name");
+  if (IsInitializer(guest, &function))
+    return Fail(env, "The reactor initializer is reserved for loading");
 
   bool byte_call = env->is_not_nil(env, args[3]);
   size_t leading = byte_call ? 2 : 0;
@@ -1173,6 +1510,7 @@ WASM_MODULE_EXPORT int emacs_module_init(struct emacs_runtime* runtime) {
   emacs_env* env = runtime->get_environment(runtime);
   Bind(env, "wasm--native-abi", 0, 0, ModuleAbi);
   Bind(env, "wasm--native-load", 4, 4, LoadCore);
+  Bind(env, "wasm--native-load-reactor", 3, 3, LoadReactor);
   Bind(env, "wasm--native-call", 4, emacs_variadic_function, CallCore);
   Bind(env, "wasm--native-unload", 1, 1, UnloadCore);
   Bind(env, "wasm--native-live-cores", 0, 0, CountCores);

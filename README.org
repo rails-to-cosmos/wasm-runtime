@@ -99,6 +99,35 @@ all initializers before binding the names. Both =wasm-let= and =wasm-let*=
 return the last result and unload in reverse order, even if a later load
 or the body fails.
 
+* Load a Go reactor
+
+This example uses Go's standard compiler and targets the WASI
+Preview 1 reactor ABI. The command was verified with Go 1.27.2.
+
+#+begin_src sh
+GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -ldflags='-s -w' \
+  -o /tmp/go-reactor.wasm test/go-reactor/main.go
+#+end_src
+
+#+begin_src emacs-lisp
+(require 'wasm-runtime)
+(let ((core (wasm-load-reactor "/tmp/go-reactor.wasm")))
+  (unwind-protect
+      (wasm-call core "count_x" (unibyte-string ?a ?x ?x ?a))
+    (wasm-unload core)))
+;; => 2
+#+end_src
+
+=wasm-load-reactor= takes a local binary and runs its =_initialize=
+export once during load. The reactor gets empty arguments and
+environment, monotonic and wall clocks, and bounded randomness.
+File descriptors, networking, blocking polling and process exit
+are unavailable. Use =unwind-protect= to release the returned core.
+Calls run synchronously. The example accepts inputs up to 64 bytes.
+See the [[file:docs/system-design/2026-12-16-wasm-runtime-system-design.md][reactor loading walkthrough]] for
+the supported imports and the failure behavior. Run =make check-go=
+to build and verify this Go example from a source checkout.
+
 * Count a byte
 
 A unibyte string in the first argument becomes a pointer and a byte
@@ -203,7 +232,8 @@ until the runtime interrupts it. Load a fresh instance to try again.
 - Use the lowercase =.wat= suffix for WebAssembly text. The input file and
   the resulting binary each have a 16 MiB limit. Syntax errors signal
   =wasm-runtime-error=. Wasmtime validates the binary and runs any
-  start function. One named memory is the only supported import.
+  start function through =wasm-load=, which supports one named memory
+  import. See [[*Load a Go reactor][Load a Go reactor]] for WASI Preview 1 imports.
   Guest GC objects and typed or non-nullable references are outside the
   Lisp interface.
 - =wasm-runtime-memory-pages= caps a new store's memory. It defaults to

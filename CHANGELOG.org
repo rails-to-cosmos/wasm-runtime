@@ -2,6 +2,14 @@
 
 * Unreleased
 
+* 0.8.0.0.20261218.0
+
+** Added
+
+- =wasm-load-reactor= loads WASI Preview 1 compute reactors, including
+  Go binaries built with =-buildmode=c-shared=. It initializes the
+  reactor once and gives it a restricted WASI interface.
+
 * 0.7.0.0.20261217.0
 
 ** Added

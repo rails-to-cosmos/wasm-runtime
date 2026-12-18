@@ -217,6 +217,8 @@
 
 (declare-function wasm--native-live-cores "wasm-runtime-native" ())
 
+(load (wasm-test--path "reactor-tests.el") nil t)
+
 (ert-deftest wasm-test-wat-import ()
   (let ((file (make-temp-file
                "linked " nil ".wat"

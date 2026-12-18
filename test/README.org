@@ -16,8 +16,13 @@ the provider, check syntax error locations and verify memory and time
 limits. Binary files still load with a =.wat= suffix. Text in a =.wasm=
 file must fail binary validation.
 
+The reactor cases use checked-in binaries to test initialization,
+restricted imports, memory and fuel without a Go installation. Run
+=make check-go= to build and exercise the standard Go reactor fixture
+with a compiler that supports =-buildmode=c-shared= for =wasip1/wasm=.
+
 Run =make check-package= to install the tarball in a temporary profile
-and call both a binary addition module and a WAT byte counter. The test
+and call a binary addition module, a WAT byte counter and a reactor. The test
 verifies the platform and SHA-256 checksums for the archive, sources
 and module. It checks diagnostics for missing, corrupt and incompatible
 artifacts and upgrades in a running Emacs. Autoload generation runs =check-parens= to reproduce
@@ -77,7 +82,8 @@ command unchanged into =test/spec/=. The suite table in
 - In =test/=, use WABT 1.0.42 for the local fixtures below.
 
 #+begin_src sh
-for name in branch native vector values import; do
-  wat2wasm "$name.wat" -o "$name.wasm"
+for file in branch.wat native.wat vector.wat values.wat import.wat \
+            reactor.wat reactor-no-memory.wat reactor-invalid/*.wat; do
+  wat2wasm "$file" -o "${file%.wat}.wasm"
 done
 #+end_src
