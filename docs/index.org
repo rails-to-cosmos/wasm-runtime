@@ -5,6 +5,7 @@
 - [[file:system-design/2026-12-16-wasm-runtime-system-design.md][System design]]
 - [[file:system-design/2026-12-17-replay-system-design.md][Passing batches to a WebAssembly guest]]
 - [[file:roadmap.org][Milestones]]
+- [[file:proposals/go-wasm.org][Proposal for concurrent Go WebAssembly]]
 - [[file:releases.org][Versioning and releases]]
 - [[file:../CHANGELOG.org][Changelog]]
 - [[file:../test/README.org][Test fixtures]]

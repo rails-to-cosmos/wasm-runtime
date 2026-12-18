@@ -1,5 +1,6 @@
 EMACS ?= emacs
 CLANG_FORMAT ?= clang-format
+GO ?= go
 WASMTIME_DIR ?= $(CURDIR)/wasmtime
 WASMTIME_LIBRARY ?= $(WASMTIME_DIR)/lib/libwasmtime.a
 EMACS_INCLUDE_DIR ?= $(shell \
@@ -43,7 +44,7 @@ PACKAGE_VERSION := $(shell sed -n 's/^;; Version: //p' wasm-runtime.el)
 PACKAGE_TARBALL := $(PACKAGE_DIR)/wasm-runtime-$(PACKAGE_VERSION).tar
 SHA256 ?= $(if $(shell command -v sha256sum),sha256sum,shasum -a 256)
 
-.PHONY: check test native check-format package check-package dist $(NATIVE_MODULE)
+.PHONY: check check-go test native check-format package check-package dist $(NATIVE_MODULE)
 check: native
 	@set -eu; \
 		tmp=$$(mktemp -d); \
@@ -58,6 +59,14 @@ check: native
 			-f ert-run-tests-batch-and-exit
 
 test: check
+
+check-go: native
+	@set -eu; \
+		tmp=$$(mktemp -d); \
+		trap 'rm -rf "$$tmp"' EXIT; \
+		GOOS=wasip1 GOARCH=wasm "$(GO)" build -buildmode=c-shared -ldflags='-s -w' \
+			-o "$$tmp/go-reactor.wasm" test/go-reactor/main.go; \
+		"$(EMACS)" -Q --batch -L . -l test/go-reactor/check.el "$$tmp/go-reactor.wasm"
 
 native: $(NATIVE_MODULE)
 # ELPA source packages build the module in the installed directory.

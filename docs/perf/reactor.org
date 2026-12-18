@@ -1,0 +1,101 @@
+#+title: Restricted Go WebAssembly reactor performance
+#+date: 2026-12-18
+
+* Existing synchronous workloads
+
+Median time per operation stayed within the 5% budget on all eight
+workloads. The largest increase was 1.79% for the 256-byte transfer.
+The baseline is =899ffaac637c20e5ac129a70e2ff5243ba750d8a=.
+
+| Workload | Baseline µs | Milestone 5 µs | Change |
+|----------+-------------+----------------+--------|
+| Binary load, add and unload | 837.500 | 842.290 | +0.57% |
+| Scalar add on a loaded core | 1.945 | 1.972 | +1.39% |
+| Count a byte in 256 bytes | 10.196 | 10.379 | +1.79% |
+| Two integer results | 2.090 | 2.074 | -0.74% |
+| Floating-point bits | 2.180 | 2.192 | +0.53% |
+| External references | 2.284 | 2.298 | +0.61% |
+| Linked-memory lifecycle | 1379.581 | 1360.917 | -1.35% |
+| WAT load, call and unload | 739.851 | 738.600 | -0.17% |
+
+Batch Emacs 31.2 loaded the Lisp sources and a native module built
+with Apple Clang 21.0.0 at =-O3= against Wasmtime 51.0.0. The host
+was an Apple M3 Pro running macOS 27.0.1 arm64. Each script ran in a
+fresh process, and six pairs alternated which build ran first.
+The table pools the six retained trial means from each process after
+discarding iteration 0. The [[file:reactor.csv][samples]] retain all iterations in microseconds.
+
+To repeat the ordinary workloads, use a checkout of the baseline
+and one of milestone 5. Point =WASMTIME_DIR= at the same Wasmtime
+51.0.0 SDK for both builds. Build each checkout with
+=make native CFLAGS=-O3= and run these commands in order for each of the
+six pairs. Reverse checkout order every other pair.
+
+#+begin_src sh
+emacs -Q --batch -L . -l docs/perf/bench.el
+emacs -Q --batch -L . -l docs/perf/extended.el
+emacs -Q --batch -L . -l docs/perf/wat-load.el test/core.wat
+#+end_src
+
+* Go reactor workloads
+
+| Workload | Experimental prototype | Milestone 5 |
+|----------+------------------------+-------------|
+| First four-byte result, ms | 255.300 | 255.930 |
+| Warm count over 64 bytes, µs | 3.646 | 3.761 |
+| Warm arithmetic over 32 KiB, µs | 481.025 | 479.192 |
+
+The experimental prototype linked Wasmtime's default WASI Preview 1
+configuration and called =_initialize= explicitly. The baseline runtime
+at =899ffaa= cannot load the WASI guest. The prototype timings give
+context for the new restricted loader. The cold measurement includes
+dynamic module loading, guest compilation, initialization and the first
+call, and excludes Emacs startup. Both warm workloads include the
+transfer to guest memory and the returned integer.
+
+The same 1,884,534-byte guest ran in both builds. It was built with Go
+1.27.2 using =GOOS=wasip1 GOARCH=wasm=, =-buildmode=c-shared= and
+=-ldflags='-s -w'=. Its SHA-256 is
+=51244238299038be4af9f8235410c16119626f961cd90ec32d05bea54e2bf225=.
+The benchmark used the experimental guest with the =run= export and
+the usual byte-buffer ABI. =make check-go= builds a separate, smaller
+correctness fixture.
+
+Run eight alternating pairs in fresh Emacs processes. Start timing
+before loading the reactor and stop after =run= counts one =x= in
+=abxc=. Then run seven warm batches per process with garbage collection
+before each batch. Average 3,000 counts of 64 =x= bytes and 60 arithmetic
+calls over the 32 KiB input per batch. For that input add
+=(17i + floor(i/29)) mod 26= to ASCII =a= for every byte position =i=
+starting from zero. The =run= parameter =0= selects counting. The
+parameter =4= selects four rounds of the arithmetic update
+=((v XOR (v >> 13)) * 16777619 + 7) mod 2^32= per byte and sums
+the results modulo 2^32. The checksum is =606021241=. Pool all
+eight first results and all 56 warm batch means per workload and build.
+This experiment measures synchronous calls on macOS and covers no
+in-process parallel execution.
+
+The following command verifies the pooled medians from the archived
+samples. The raw first-result median is in microseconds.
+
+#+begin_src sh
+python3 - docs/perf/reactor.csv <<'PY'
+import csv
+import sys
+from collections import defaultdict
+from statistics import median
+
+samples = defaultdict(list)
+with open(sys.argv[1], newline="") as stream:
+    for row in csv.DictReader(stream):
+        if row["group"] == "ordinary" and row["iteration"] == "0":
+            continue
+        key = row["group"], row["workload"], row["build"]
+        samples[key].append(float(row["us"]))
+
+for (group, workload, build), durations in samples.items():
+    expected = 36 if group == "ordinary" else 8 if workload == "first" else 56
+    assert len(durations) == expected
+    print(group, workload, build, len(durations), f"{median(durations):.3f}")
+PY
+#+end_src

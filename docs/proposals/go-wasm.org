@@ -1,0 +1,166 @@
+#+title: Concurrent Go WebAssembly in Emacs
+#+date: 2026-12-18
+
+* Goal
+
+Let an Emacs package reuse a Go library in a WebAssembly reactor and
+execute independent requests concurrently without blocking interactive
+Emacs. Keep the synchronous API available for short calls and use a
+small, bounded pool when enough work is available to benefit from
+multiple cores. The milestones below are proposed in dependency order.
+Performance targets are acceptance criteria for the relevant milestones.
+
+* Evidence
+
+The December 18 Emacs performance report, /Go WebAssembly performance
+in Emacs/, used Emacs 31.2, Wasmtime 51.0.0, Go 1.27.2 and an Apple M3
+Pro on macOS arm64. An experimental build of wasm-runtime at =899ffaa=
+linked WASI Preview 1 with no inherited environment, directories or
+standard streams. The following are medians from that machine.
+
+| Workload | Result |
+|----------+--------|
+| Go first load through first four-byte result | 257.49 ms |
+| C first load through first four-byte result | 7.92 ms |
+| Go reactor initialization alone | 0.77 ms |
+| Warm 64-byte count, Go / C | 3.23 / 3.12 µs |
+| Warm 32 KiB arithmetic, Go / C / persistent native Go | 374.88 / 100.44 / 87.31 µs |
+| Warm 32 KiB arithmetic, native-compiled Lisp | 3,460 µs |
+| Resident 32 KiB arithmetic, direct / four Go goroutines in one instance | 346.69 / 361.25 µs |
+| 384 resident calls, one / four preloaded Emacs processes | 133.076 / 34.354 ms |
+
+Go's 1.88 MB reactor spends most of its startup time before
+initialization. Retaining 32 KiB in guest memory saved around 28 µs
+per request. Counting that input in 512 separate calls took 2,154 µs,
+compared with 85 µs in one call. Four preloaded processes achieved
+3.87× throughput on independent computation. That experiment excluded
+startup, input distribution and large result merging. An in-process
+pool, sustained garbage collection, peak memory and interactive input
+latency remain to be measured. The results motivate reusing compiled
+code and instances, coalescing transfers and measuring parallelism
+across stores. Simple searches already have fast Emacs primitives.
+
+* Implemented milestone
+
+** 5. Load a restricted WASI Preview 1 reactor
+
+=wasm-load-reactor= is an opt-in loader for binaries built with
+=GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared=. For example,
+an Emacs package loads a Go reactor that counts occurrences of =x= and
+calls its scalar export with the bytes =axxa=. A successful load returns
+a core usable through the usual call and unload operations. The call
+returns =2=. A later load of the same binary gets fresh guest state.
+
+Lisp validates the request and hands the binary path and limits to the
+native module. The native module creates the store and resolves only
+reviewed =wasi_snapshot_preview1= function imports. It requires a
+reactor =_initialize= export with signature =() -> ()= and rejects
+command entry points, start sections and other imports. It runs
+=_initialize= once during load and publishes the core only after it
+returns successfully. The core owns its instance and store. The
+existing memory limit, fuel and deadline safeguards apply to guest
+initialization and ordinary calls. The host checks guest memory ranges
+before writing to them and charges random output to the fuel budget.
+
+Supply the clock, randomness and empty arguments and environment
+semantics needed by the supported Go reactor. Provide no inherited
+arguments, environment, filesystem, standard streams or network.
+Any required import for an unavailable operation must return a bounded
+failure promptly. In particular, =poll_oneoff= cannot sleep, and
+=proc_exit= traps without terminating Emacs. A rejected import,
+malformed initializer, trap, timeout or fuel exhaustion fails the load,
+releases partially built native resources and leaves no usable core.
+A package can retry by loading a corrected reactor. Scope support to
+compute reactors whose host operations fit this profile.
+
+The existing =wasm-load= entry point retains its WASM and WAT behavior
+and import rules. Preserve explicit memory linking and its lifetime
+rules, scoped APIs, diagnostics and ordinary handle cleanup.
+
+The [[file:../roadmap.org::*5. Load a restricted WASI Preview 1 reactor][milestone checks]] cover initialization, isolated state, successful
+calls, cleanup and the restricted WASI interface. The standard Go
+build runs through =make check-go=. The [[file:../perf/reactor.org][matched comparison]]
+against =899ffaa= kept all eight synchronous workloads within 5%.
+
+* Proposed followups
+
+** 6. Share compiled code and isolate deadlines
+
+Use one compatible engine configuration for reuse and keep the module
+cache bounded by entry count and retained code size. Identify modules
+by their bytes and compatible engine and compilation settings. The cache
+owns references to compiled modules. Instantiation takes its own reference
+and allocates a fresh store, so eviction and source replacement have
+well-defined effects. Use one process-local cache initially. Measure
+cold compilation, warm cache hits, eviction and concurrent load bursts.
+
+A shared engine epoch is a wakeup mechanism. Each active store checks
+its own monotonic deadline and cancellation state. Verify that expiring
+one store leaves another store's work running and that retries and
+unloads reclaim their resources. Preserve the synchronous performance
+budget and target a cached Go load through the first scalar result in
+under 10 ms after the native module is loaded.
+
+** 7. Submit and cancel asynchronous jobs
+
+Add bounded submission and a way to observe completion on the Emacs
+thread. At submission the native side takes ownership of copied input
+and retains the resources it needs. A worker owns each active store
+while executing guest code. Workers handle native data and report
+completion through a bounded queue. Create Lisp results and invoke any
+callbacks on the Emacs thread. Define admission under saturation,
+cancellation before and during execution, exactly one terminal result
+and cleanup after abandonment, unload or shutdown. Unload must wait
+to release store resources until their owner finishes with them.
+
+Verify queue saturation and races among completion, cancellation and
+unload. Target median submission under 50 µs for a scalar job and
+running cancellation under 50 ms at the 95th percentile, measured from
+cancellation request through terminal acknowledgement on Emacs. Record
+interactive input delay during execution and completion delivery.
+
+** 8. Run independent stores in a bounded worker pool
+
+Give each worker an isolated store and reactor instance initialized
+from shared compiled code. An instance executes one export at a time.
+Each instance retains its own guest state. Require the caller to choose
+independent work for the pool. Cap workers and queued input, account
+for per-store memory and define fresh initialization after a failed
+worker. Shut down the pool by resolving queued and active jobs, then
+joining workers and releasing their stores.
+
+Target at least 3× throughput on four workers over one for the same
+384 resident 32 KiB arithmetic calls, checking every checksum. Report
+startup and cold data distribution separately, plus end-to-end timings
+with copied inputs and outputs. Measure peak memory and confirm that
+per-store cancellation leaves other workers running.
+
+** 9. Return ordered map results
+
+Submit a sequence of independent requests to the pool and preserve input
+order in the returned sequence. Assign each input a position and retain
+completed results within a bounded window. Define partial failure and
+cancellation behavior before exposing the operation. Verify ordering
+with deliberately skewed task lengths, as well as duplicate inputs,
+failures and cancellation under backpressure.
+
+** 10. Transfer batches
+
+Support bounded batches that move multiple records across the Lisp and
+WASM boundary in one operation. Reuse the existing guest transfer
+conventions where they fit. Make buffer ownership, checked lengths and
+partial progress explicit. Compare repeated scalar calls, resident data
+and batch transfers using representative input and output sizes, and
+record throughput, copy costs, peak memory and cancellation latency.
+
+** 11. Stabilize on supported platforms
+
+Run clean installation, compatibility, concurrency, resource and
+interactive latency checks on macOS arm64, Linux arm64 and Windows
+x86-64. Record actual coverage, runtime and compiler versions, raw
+samples and known gaps. Check that the scalar call path meets a median
+warm target under 5 µs for a small Go request on the reference machine.
+Require zero leaked stores, workers and jobs after repeated load, run,
+cancel and shutdown cycles, including failure paths. Recheck the 5%
+synchronous regression budget at each implementation milestone and
+report measured scope before any distribution decision.

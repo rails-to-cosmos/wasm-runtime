@@ -1,6 +1,6 @@
 ;;; wasm-runtime.el --- Run WebAssembly in Wasmtime -*- lexical-binding: t -*-
 
-;; Version: 0.7.0.0.20261217.0
+;; Version: 0.8.0.0.20261218.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 
@@ -32,6 +32,7 @@ A linked instance inherits its provider's store limit."
   'wasm-runtime-error)
 
 (declare-function wasm--native-load "wasm-runtime-native" (file timeout pages imports))
+(declare-function wasm--native-load-reactor "wasm-runtime-native" (file timeout pages))
 (declare-function wasm--native-call "wasm-runtime-native" (core export timeout bytes &rest args))
 (declare-function wasm--native-unload "wasm-runtime-native" (core))
 
@@ -139,25 +140,48 @@ A linked instance inherits its provider's store limit."
     (signal 'wasm-runtime-error '("Expected a positive, finite timeout")))
   (float wasm-runtime-timeout))
 
+(defun wasm--check-memory-limit ()
+  "Validate the configured memory limit for a new store."
+  (unless (and (integerp wasm-runtime-memory-pages)
+               (<= 0 wasm-runtime-memory-pages 1024))
+    (signal 'wasm-runtime-error '("Expected a memory limit from 0 to 1024 pages"))))
+
+(defun wasm--local-module-path (file)
+  "Return the expanded path to the local module FILE."
+  (let ((path (expand-file-name file)))
+    (when (or (file-remote-p path) (not (file-regular-p path)))
+      (signal 'wasm-runtime-error '("Expected a local WebAssembly file")))
+    path))
+
 (defun wasm-load (file &optional imports)
   "Load local WebAssembly FILE and return a stateful instance.
 FILE can be a binary module or a .wat text module assembled in memory.
 IMPORTS is an alist mapping module name strings to live core handles.
 The module can import one named memory export from a supplied core."
-  (unless (and (integerp wasm-runtime-memory-pages)
-               (<= 0 wasm-runtime-memory-pages 1024))
-    (signal 'wasm-runtime-error '("Expected a memory limit from 0 to 1024 pages")))
+  (wasm--check-memory-limit)
   (unless (and (proper-list-p imports)
                (cl-every (lambda (entry) (and (consp entry) (stringp (car entry))))
                          imports))
     (signal 'wasm-runtime-error '("Expected an alist of module names and cores")))
-  (let ((path (expand-file-name file))
+  (let ((path (wasm--local-module-path file))
         (bindings (vconcat (cl-loop for (name . core) in imports
                                     append (list name core)))))
-    (when (or (file-remote-p path) (not (file-regular-p path)))
-      (signal 'wasm-runtime-error '("Expected a local WebAssembly file")))
     (wasm--ensure-module)
     (wasm--native-load path (wasm--timeout) wasm-runtime-memory-pages bindings)))
+
+(defun wasm-load-reactor (file)
+  "Load and initialize a restricted WASI Preview 1 reactor binary FILE.
+Run its _initialize export once under the configured store limits.
+The reactor receives empty arguments and environment and no inherited
+files, streams or network.  Use `wasm-call' and `wasm-unload' on the
+returned instance."
+  (wasm--check-memory-limit)
+  (let ((path (wasm--local-module-path file)))
+    (wasm--ensure-module)
+    (unless (fboundp 'wasm--native-load-reactor)
+      (signal 'wasm-runtime-error
+              '("Native module lacks reactor support. Reinstall the package and restart Emacs.")))
+    (wasm--native-load-reactor path (wasm--timeout) wasm-runtime-memory-pages)))
 
 (defun wasm-call (core export &rest args)
   "Call EXPORT on CORE with ARGS.

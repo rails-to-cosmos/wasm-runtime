@@ -86,6 +86,10 @@
           (should (= 42 (wasm-call core "add" 20 22))))
         (wasm-let ((core "test/core.wat"))
           (should (= 3 (wasm-call core "count_byte" 0 6 ?a))))
+        (let ((core (wasm-load-reactor "test/reactor.wasm")))
+          (unwind-protect
+              (should (= 1 (wasm-call core "initialized")))
+            (wasm-unload core)))
         ;; An upgraded wrapper must never silently call the already loaded module.
         (let ((wasm--expected-module-abi (1+ wasm--expected-module-abi)))
           (wasm-test--diagnostic "restart"))

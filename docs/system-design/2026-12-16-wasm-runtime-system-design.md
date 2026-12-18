@@ -54,6 +54,56 @@ A handle is live while it owns a store reference. A failed load releases
 that reference through the same cleanup path as an explicit unload.
 Closing one handle leaves the other instances and their memory usable.
 
+## Loading a WASI Preview 1 reactor
+
+Build [the Go example](../../test/go-reactor/main.go) with
+`GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared`, then load the
+result with `wasm-load-reactor`. Calling `count_x` with the unibyte
+string `axxa` returns 2. A second load starts with separate guest
+state. The [README](../../README.org) shows the build, call and unload.
+
+The Lisp wrapper validates the local file and configured limits and
+passes the path to the native module. The native module compiles the
+binary for a new engine and binds only the WASI Preview 1 imports
+listed below. Each import must be a function with the expected name
+and signature. The module rejects a start section, a `_start` export,
+and a missing or wrongly typed `_initialize` export. The file,
+engine, store and import bindings belong to the native loader until
+it runs `_initialize` under the store's fuel and deadline and hands
+Emacs the core handle. The core retains ownership of its store
+reference after load. The runtime reserves the initializer by function
+identity, including export aliases and returned function references.
+
+| Imports | Behavior |
+|---|---|
+| `args_get`, `args_sizes_get`, `environ_get`, `environ_sizes_get` | Empty arguments and environment |
+| `clock_time_get` | Wall and monotonic clocks |
+| `random_get` | OS randomness, up to 64 KiB per invocation and charged to the current call's fuel |
+| `sched_yield` | Returns immediately |
+| `fd_write` | Returns bad file descriptor |
+| `poll_oneoff` | Returns operation unavailable immediately |
+| `proc_exit` | Traps the guest |
+
+The host callbacks that write data check the target range in the
+reactor's non-shared 32-bit memory export. The profile supplies no
+ambient authority to inspect files, inherit streams or access the
+network. The native watchdog only advances the engine's epoch. A
+load that fails validation, hits a trap or runs out of time or fuel
+signals a Lisp error and closes the partially created core. A
+corrected binary can be loaded again. After a successful load,
+`wasm-call` and `wasm-unload` follow the ordinary handle lifecycle.
+
+The [binary test fixture](../../test/reactor.wat) covers initialization
+and the restricted imports without requiring Go. `make check-go`
+builds the [Go example](../../test/go-reactor/main.go), verifies its
+initializer and calls it with a binary buffer.
+
+On the reference macOS arm64 machine, the experimental Go fixture
+returned its first four-byte result in a median 255.93 ms. Ordinary
+synchronous workloads stayed within 5% of the baseline. The Go
+comparison used a separate experimental WASI prototype for context.
+[Measurements and raw samples](../perf/reactor.org)
+
 ## Tracing a typed call
 
 1. `wasm-call` resolves the export and checks the requested arguments

@@ -43,3 +43,24 @@ See the [[file:releases.org][distribution checks]] and [[file:perf/distribution.
 Reusing an instance reduced the cost of loading the guest. The full
 round trip still took longer than Lisp on all four synthetic workloads.
 See the [[file:perf/replay.org][measurements and raw samples]].
+
+* DONE 5. Load a restricted WASI Preview 1 reactor
+
+- [X] Load and initialize a standard Go =wasip1/wasm= reactor explicitly.
+- [X] Enforce a bounded host interface and preserve ordinary loading,
+  memory linking and scoped cleanup.
+- [X] Cover initialization, malformed imports and denied operations in
+  the regular suite and provide an optional Go build check.
+- [X] Verify the synchronous performance budget and review the candidate.
+
+macOS arm64 passed all 64 ERT cases, all five downstream CSV WASM
+cases, formatting, the optional Go build check and a staged package
+installation. Each of the eight targeted mutations triggered a test
+failure. Linux arm64 with Emacs 30.1 passed all 64 cases and staged
+installation. It also ran both Go fixtures built on macOS, including
+the lifecycle and repeated goroutine checks. Windows x86-64 passed a
+MinGW compiler syntax check. The Windows runtime remains untested for
+this milestone.
+
+The [[file:perf/reactor.org][measured synchronous workloads]] stayed within the 5% budget.
+Milestones 6–11 are proposed in the [[file:proposals/go-wasm.org::*Proposed followups][Go WebAssembly proposal]].
