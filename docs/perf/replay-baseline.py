@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a pinned Org Glance synthetic replay baseline and write raw CSV."""
+"""Measure synthetic log replay and write raw CSV."""
 
 import argparse
 import csv
@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-# Org Glance 10de14cfc9d3c5d1cb36e43460896531c382a42e.
+# Reference scanner at 10de14cfc9d3c5d1cb36e43460896531c382a42e.
 PINNED_SOURCES = {
     "org-glance-storage.el": "83037381b0b88f63237a649cdfdfde3f7de6162f8948fd4c0bdb21e486499cc0",
     "org-glance-graph.el": "32b628835d63647e04a575a27f10693f181e49872edbc1bdb8df2a917dfcf432",
@@ -93,7 +93,7 @@ def sample_order(pair, guest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("glance", type=Path, help="directory containing pinned Org Glance")
+    parser.add_argument("reference", type=Path, help="pinned scanner checkout")
     parser.add_argument("--dep", type=Path, action="append", default=[],
                         help="dependency directory to add to Emacs load-path (repeatable)")
     parser.add_argument("--emacs", default="emacs")
@@ -114,10 +114,10 @@ def main():
     if system not in ("Darwin", "Linux"):
         parser.error("peak RSS sampling requires macOS or GNU time on Linux")
 
-    source = args.glance / "src" / "data"
+    source = args.reference / "src" / "data"
     for filename, expected in PINNED_SOURCES.items():
         if hashlib.sha256((source / filename).read_bytes()).hexdigest() != expected:
-            parser.error(f"{filename} does not match the pinned Org Glance source")
+            parser.error(f"{filename} does not match the pinned scanner source")
 
     env = dict(os.environ, LC_ALL="C")
     with tempfile.TemporaryDirectory(prefix="wasm-replay-") as directory:

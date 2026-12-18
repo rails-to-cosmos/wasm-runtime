@@ -46,8 +46,8 @@ between workloads are excluded. The [[file:interface.csv][samples]] use microsec
 operation. Empty cells indicate workloads outside that run.
 
 From a checkout with =WASMTIME_DIR= exported as an absolute directory,
-run the following commands. Results cover this host only. Peak memory,
-other architectures and Org Glance replay remain unmeasured.
+run the following commands. Results cover this host only. These runs did
+not measure peak memory or cover other architectures.
 
 #+begin_src sh
 set -eu

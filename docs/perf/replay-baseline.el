@@ -1,4 +1,4 @@
-;;; replay-baseline.el --- Measure a synthetic Org Glance WAL scan -*- lexical-binding: t; -*-
+;;; replay-baseline.el --- Measure a synthetic log scan -*- lexical-binding: t; -*-
 (require 'org-glance-graph)
 
 (declare-function wasm-replay-guest-cold "replay-guest" (graph file batch-size))

@@ -34,11 +34,12 @@ default. The report lists 928 excluded commands separately.
 Verified on macOS arm64, Linux arm64 and [[https://github.com/rails-to-cosmos/wasm-runtime/actions/runs/49918346134][Windows x86-64]].
 See the [[file:releases.org][distribution checks]] and [[file:perf/distribution.org][first-call measurements]].
 
-* DONE 4. Evaluate Org Glance log replay
+* DONE 4. Measure the cost of batch transfers
 
-- [X] Define how the guest returns record indices.
-- [X] Match Lisp replay order, tombstones, counts and maximum sequence across batches.
-- [X] Measure complete replay time and memory use, including data transfer, before choosing a backend.
+- [X] Send batches of UTF-8 IDs to a WebAssembly guest.
+- [X] Verify that paged results reconstruct the same records as Lisp.
+- [X] Compare elapsed time and peak memory for fresh and reused instances.
 
-Keep replay in Lisp. The test guest matched replay state and increased time
-and peak memory on all four workloads. See the [[file:perf/replay.org][findings and raw samples]].
+Reusing an instance reduced the cost of loading the guest. The full
+round trip still took longer than Lisp on all four synthetic workloads.
+See the [[file:perf/replay.org][measurements and raw samples]].

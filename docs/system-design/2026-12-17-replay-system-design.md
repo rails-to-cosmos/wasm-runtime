@@ -1,10 +1,10 @@
-# Org Glance replay benchmark · 17 December 2026
+# Passing batches to a WebAssembly guest · 17 December 2026
 
-The benchmark asks whether a WebAssembly guest can reduce a synthetic Org Glance log quickly enough to cover the cost of packing IDs, transferring batches and reconstructing records. The `--guest` run compares full Lisp replay with a freshly loaded guest and a reused guest. The `--check-guest` run compares returned states with the pinned Lisp reducer before interpreting timings. [Benchmark driver](../perf/replay-baseline.py) · [Performance report](../perf/replay.org)
+The benchmark asks whether a WebAssembly guest can reduce a synthetic log quickly enough to cover the cost of packing IDs, transferring batches and reconstructing records. The `--guest` run compares full Lisp replay with a freshly loaded guest and a reused guest. The `--check-guest` run compares returned states with the pinned Lisp reducer before interpreting timings. [Benchmark driver](../perf/replay-baseline.py) · [Performance report](../perf/replay.org)
 
 ## Replay a segmented log
 
-Consider a sealed segment with A at sequence 99 and B at sequence 3. The open segment has an A tombstone, C, a B tombstone and a re-added A without a sequence. The scanner visits sealed segments in manifest order and the open segment last. The order and sequence fields in this example are fixed by the parity test. [Pinned scanner and reducer](https://github.com/rails-to-cosmos/org-glance/blob/10de14cfc9d3c5d1cb36e43460896531c382a42e/src/data/org-glance-graph.el#L390-L439) · [Fixture](../perf/replay-guest-test.el)
+Consider a sealed segment with A at sequence 99 and B at sequence 3. The open segment has an A tombstone, C, a B tombstone and a re-added A without a sequence. The scanner visits sealed segments in manifest order and the open segment last. The order and sequence fields in this example are fixed by the parity test. [Fixture](../perf/replay-guest-test.el)
 
 | Position | Segment | Record | Sequence |
 |---:|---|---|---:|

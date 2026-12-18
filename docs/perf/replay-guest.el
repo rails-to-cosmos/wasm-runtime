@@ -1,4 +1,4 @@
-;;; replay-guest.el --- Experimental bounded Org Glance WAL reducer -*- lexical-binding: t; -*-
+;;; replay-guest.el --- Reduce batches of IDs in WebAssembly -*- lexical-binding: t; -*-
 (require 'org-glance-graph)
 (require 'wasm-runtime)
 

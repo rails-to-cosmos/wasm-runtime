@@ -28,8 +28,8 @@ joins the watchdog. Native trial averages ranged from 875 to 4,115 µs.
 Round medians were 932 and 1,053 µs.
 
 Counting ran about 287 times faster. Addition saved less than 1 µs.
-No budget was specified. The measurements exclude peak memory,
-Org Glance replay and other platforms.
+No budget was specified. The measurements exclude peak memory
+and other platforms.
 
 * Reproduction
 
