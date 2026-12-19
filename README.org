@@ -236,6 +236,11 @@ until the runtime interrupts it. Load a fresh instance to try again.
   import. See [[*Load a Go reactor][Load a Go reactor]] for WASI Preview 1 imports.
   Guest GC objects and typed or non-nullable references are outside the
   Lisp interface.
+- Loads share one Wasmtime engine and reuse compiled code for identical
+  binary bytes. WAT is assembled before lookup. The cache keeps up to
+  32 entries and 32 MiB of binary keys and compiled images per Emacs
+  process. Loads still read the file and apply the requested import
+  rules. Unlinked instances have fresh stores and independent state.
 - =wasm-runtime-memory-pages= caps a new store's memory. It defaults to
   256 pages (16 MiB) and permits up to 1024 (64 MiB). Linked cores
   inherit their provider's limit. A store can allocate at most 64
@@ -243,8 +248,9 @@ until the runtime interrupts it. Load a fresh instance to try again.
   an instance slot while another handle keeps the store open.
 - Each load or call has 10 million fuel units and a deadline of
   =wasm-runtime-timeout= seconds (default 5). The watchdog covers guest
-  execution, including start. Text conversion and compilation run
-  synchronously and count toward the deadline.
+  execution, including start. Each store checks its own deadline when
+  a watchdog advances the shared engine's epoch. Text conversion and
+  compilation run synchronously and count toward the deadline.
 - Ordinary traps signal =wasm-runtime-error= and retain state changes.
   Fuel or deadline exhaustion signals =wasm-runtime-timeout= and closes
   the affected core. Linked cores stay usable and retain any writes to

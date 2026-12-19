@@ -12,6 +12,16 @@
   (should-error (wasm-load-reactor (wasm-test--path "reactor.wat"))
                 :type 'wasm-runtime-error))
 
+(ert-deftest wasm-test-cache-applies-current-import-policy ()
+  (wasm-test--with-empty-cache
+    (wasm-test--with-reactor core
+      (should-error (wasm-load (wasm-test--path "reactor.wasm"))
+                    :type 'wasm-runtime-error :exclude-subtypes t)
+      (wasm-test--with-reactor other
+        (should (= 1 (wasm-call other "initialized")))
+        (should (= 1 (wasm-call core "initialized"))))
+      (should (equal '(2 1 1) (seq-take (wasm--native-cache-info) 3))))))
+
 (ert-deftest wasm-test-reactor-state-and-unload ()
   (wasm--ensure-module)
   (let ((baseline (wasm--native-live-cores)))

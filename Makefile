@@ -37,6 +37,8 @@ endif
 
 NATIVE_SOURCE := src/wasm-runtime-native.c
 NATIVE_MODULE := wasm-runtime-native$(MODULE_SUFFIX)
+NATIVE_FLAGS = $(CPPFLAGS) $(OS_CPPFLAGS) $(CFLAGS) $(OS_CFLAGS) -std=c17 -Wall -Wextra -Werror \
+  -I"$(EMACS_INCLUDE_DIR)" -I"$(WASMTIME_DIR)/include"
 PACKAGE_OUTPUT ?= dist/packages
 PACKAGE_PLATFORM := $(TARGET_OS)-$(TARGET_ARCH)
 PACKAGE_DIR := $(PACKAGE_OUTPUT)/$(PACKAGE_PLATFORM)
@@ -44,8 +46,8 @@ PACKAGE_VERSION := $(shell sed -n 's/^;; Version: //p' wasm-runtime.el)
 PACKAGE_TARBALL := $(PACKAGE_DIR)/wasm-runtime-$(PACKAGE_VERSION).tar
 SHA256 ?= $(if $(shell command -v sha256sum),sha256sum,shasum -a 256)
 
-.PHONY: check check-go test native check-format package check-package dist $(NATIVE_MODULE)
-check: native
+.PHONY: check check-go check-epochs test native check-format package check-package dist $(NATIVE_MODULE)
+check: check-epochs
 	@set -eu; \
 		tmp=$$(mktemp -d); \
 		trap 'rm -rf "$$tmp"' EXIT; \
@@ -59,6 +61,14 @@ check: native
 			-f ert-run-tests-batch-and-exit
 
 test: check
+
+check-epochs: native
+	@set -eu; \
+		tmp=$$(mktemp -d ./.wasm-build.XXXXXX); \
+		trap 'rm -rf "$$tmp"' EXIT; \
+		$(CC) $(NATIVE_FLAGS) test/epoch-isolation.c "$(WASMTIME_LIBRARY)" \
+			$(filter-out -bundle -shared,$(MODULE_LINK)) $(LDFLAGS) -o "$$tmp/epoch-isolation.exe"; \
+		"$$tmp/epoch-isolation.exe"
 
 check-go: native
 	@set -eu; \
@@ -82,13 +92,11 @@ $(NATIVE_MODULE):
 	@set -eu; \
 		tmp=$$(mktemp -d ./.wasm-build.XXXXXX); \
 		trap 'rm -rf "$$tmp"' EXIT; \
-		$(CC) $(CPPFLAGS) $(OS_CPPFLAGS) $(CFLAGS) $(OS_CFLAGS) -std=c17 -Wall -Wextra -Werror \
-			-I"$(EMACS_INCLUDE_DIR)" -I"$(WASMTIME_DIR)/include" \
-			$(NATIVE_SOURCE) "$(WASMTIME_LIBRARY)" $(MODULE_LINK) $(LDFLAGS) -o "$$tmp/$@"; \
+		$(CC) $(NATIVE_FLAGS) $(NATIVE_SOURCE) "$(WASMTIME_LIBRARY)" $(MODULE_LINK) $(LDFLAGS) -o "$$tmp/$@"; \
 		mv "$$tmp/$@" "$@"
 
 check-format:
-	$(CLANG_FORMAT) --dry-run --Werror $(NATIVE_SOURCE)
+	$(CLANG_FORMAT) --dry-run --Werror $(NATIVE_SOURCE) test/epoch-isolation.c
 
 package: native
 	@set -eu; \

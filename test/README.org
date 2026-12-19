@@ -11,6 +11,11 @@ ownership and garbage collection, interruption, binary transfers, mixed
 results, reference lifetimes, memory limits and shared memory after
 unload or timeout.
 
+The native epoch regression injects a shared engine wake with one
+expired store and one still within its deadline. The expired store
+reports a timeout and the other returns 42. Run it on its own with
+=make check-epochs=.
+
 The WAT cases link two text modules, read shared memory after closing
 the provider, check syntax error locations and verify memory and time
 limits. Binary files still load with a =.wat= suffix. Text in a =.wasm=

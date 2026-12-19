@@ -1,5 +1,6 @@
 #+title: Performance reports
 
+- [[file:cache.org][Shared compilation cache and deadlines]]
 - [[file:reactor.org][Restricted Go WebAssembly reactor]]
 - [[file:replay.org][Batch transfers and result pages]]
 - [[file:wat-load.org][Loading WebAssembly text in Emacs]]

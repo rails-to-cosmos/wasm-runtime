@@ -1,0 +1,135 @@
+#+title: Shared compilation cache and deadline performance
+#+date: 2026-12-18
+
+* Existing synchronous workloads
+
+Median time per operation stayed within the 5% regression budget on
+all eight existing workloads. The baseline is
+=2d28c57447101e7adbb1b67b855c224d1f1bf236=. The measured M6 source
+manifest has SHA-256
+=b5e36a9e5536f0a4d2f42884be97d2db2a1c945cf02248c135367f8ad8e3e8ef=.
+
+| Workload                        | Baseline µs | M6 µs   | Change  |
+|---------------------------------+-------------+---------+---------|
+| Binary load, add and unload     |     833.200 |  52.320 | -93.72% |
+| Scalar add on a loaded core     |       1.966 |   1.956 |  -0.53% |
+| Count a byte in 256 bytes       |      10.268 |  10.065 |  -1.98% |
+| Two integer results             |       2.072 |   2.090 |  +0.82% |
+| Floating-point bits             |       2.189 |   2.215 |  +1.19% |
+| External references             |       2.293 |   2.313 |  +0.87% |
+| Linked-memory lifecycle         |    1377.117 | 133.633 | -90.30% |
+| WAT load, call and unload       |     745.720 | 103.769 | -86.08% |
+
+The runs used an Apple M3 Pro with macOS 27.0.1 arm64, Emacs 31.2,
+Apple Clang 21.0.0 at =-O3= and the static Wasmtime 51.0.0 SDK.
+Build both checkouts with =make native CFLAGS=-O3= and the same
+=WASMTIME_DIR=. Run these commands from each checkout for six pairs,
+alternating which checkout runs first. Retain the six trial means
+from each process after discarding iteration 0. The sample file
+preserves the discarded iterations. [[file:cache.csv][Raw samples]]
+
+#+begin_src sh
+emacs -Q --batch -L . -l docs/perf/bench.el
+emacs -Q --batch -L . -l docs/perf/extended.el
+emacs -Q --batch -L . -l docs/perf/wat-load.el test/core.wat
+#+end_src
+
+* Go reactor loads and calls
+
+A fresh instance from the cache reached its first scalar result in a
+median 0.685 ms after native module setup, within the 10 ms target.
+The first load in a fresh process still spends about 250 ms compiling
+and initializing the Go reactor.
+
+| Workload                               | Unit | Baseline |       M6 | Change  |
+|----------------------------------------+------+----------+----------+---------|
+| First four-byte result with setup      | ms   |  258.033 |  256.863 |  -0.45% |
+| Warm count over 64 bytes               | µs   |    3.774 |    3.714 |  -1.59% |
+| Warm arithmetic over 32 KiB            | µs   |  480.917 |  485.966 |  +1.05% |
+| Cold, after native module setup        | ms   |  253.386 |  250.299 |  -1.22% |
+| Reload through first scalar            | ms   |  242.719 |    0.685 | -99.72% |
+| Load 33 distinct small modules         | ms   |   26.104 |   26.797 |  +2.66% |
+| Reload after eviction                  | ms   |  240.446 |  243.917 |  +1.44% |
+| First burst of four callers            | ms   |  982.955 |  256.997 | -73.85% |
+| Repeated bursts of four callers        | ms   |  956.069 |    1.436 | -99.85% |
+| Native peer deadline, elapsed          | ms   |    7.507 |    7.505 |  -0.02% |
+
+Both builds used the 1,884,534-byte Go 1.27.2 reactor from the M5
+measurements, with exports =run= and =resident=. It was built with
+=GOOS=wasip1 GOARCH=wasm=, =-buildmode=c-shared= and
+=-ldflags='-s -w'=. Its SHA-256 is
+=51244238299038be4af9f8235410c16119626f961cd90ec32d05bea54e2bf225=.
+The first-result and warm call procedures use the input and checksums
+from M5. This run used six alternating pairs. Each build contributes
+six first results and 42 means per warm workload. [[file:reactor.org][M5 workloads]]
+
+For the load and eviction measurements, run a separate batch Emacs
+with the same six-pair order. Call =wasm--ensure-module= first. Time
+=wasm-load-reactor= through the initial =resident(64, 0)= scalar
+result, which must be zero. After timing, call =run= on 64 =x= bytes
+to check the result and change guest memory, then unload. Repeat
+three times in the same process, checking that each new instance
+starts with zeroed resident input. Load and unload 33 copies of
+=test/core.wasm= made byte-distinct with custom sections. Check that
+each returns zero from =get=. Then measure the Go load again with
+the same initial-state check. M6 ends with three hits, 35 misses and
+32 retained entries, including the recompiled reactor. Reload pools
+18 results per build. The cold, churn and evicted groups have six
+results per build.
+
+For the burst measurement, start three alternating pairs of fresh
+Emacs processes with the native module already loaded. In each
+process, release four Lisp threads together and time joining them
+after each loads the Go reactor and counts one =x= in =abxc=. The
+Emacs execution model serializes the native loads and calls. M6 compiles
+once in the first round and serves hits for the other three callers
+and the seven subsequent rounds. After each round, check a count of
+two for =xx= in each instance, unload all four and confirm zero live
+cores. The burst reports medians over three first rounds and 21
+repeated rounds per build.
+
+* Deadline isolation
+
+The [[file:../../test/epoch-isolation.c][native regression]] injects
+one shared epoch wake with an expired store and a healthy store.
+=make check-epochs= checks that the expired store stops and the other
+returns 42.
+
+A separate native harness compiled the same runtime source and
+started two stores on separate threads. In each of 32 trials per
+build, one store looped until a host callback opened a gate while
+the other ran a guest spin loop with a 5 ms deadline and enough
+fuel to keep running. After the spin loop timed out, the harness
+verified that it still had fuel, opened the gate, checked that the
+peer returned 42 and called the peer again before unloading. The
+median elapsed time to stop the spin was 7.505 ms for M6, with a
+range of 5.504–7.527 ms. This observed range includes thread
+scheduling on macOS arm64. [[file:cache.csv][Raw samples]]
+
+* Verify the medians
+
+#+begin_src sh
+python3 - docs/perf/cache.csv <<'PY'
+import csv
+import sys
+from collections import defaultdict
+from statistics import median
+
+samples = defaultdict(list)
+with open(sys.argv[1], newline="") as stream:
+    for row in csv.DictReader(stream):
+        if row["group"] == "ordinary" and row["iteration"] == "0":
+            continue
+        key = row["workload"], row["build"]
+        samples[key].append(float(row["us"]))
+
+for (workload, build), durations in samples.items():
+    if build != "before":
+        continue
+    candidate = samples[workload, "after"]
+    assert len(durations) == len(candidate)
+    before, after = median(durations), median(candidate)
+    print(workload, len(durations), f"{before:.3f}", f"{after:.3f}",
+          f"{100 * (after / before - 1):+.2f}%")
+PY
+#+end_src

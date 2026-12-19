@@ -82,24 +82,24 @@ calls, cleanup and the restricted WASI interface. The standard Go
 build runs through =make check-go=. The [[file:../perf/reactor.org][matched comparison]]
 against =899ffaa= kept all eight synchronous workloads within 5%.
 
+* 6. Shared compiled code and deadline isolation
+
+The process-local cache uses a shared engine and retains compiled
+modules by their exact binary bytes. It evicts the least recently
+used entries under separate count and retained code limits. Each
+unlinked load instantiates with a fresh store and import bindings.
+
+A shared epoch wakes active stores. Each store checks its own
+monotonic deadline. The native tests verify that expiry in one
+store leaves another store's work running. Explicit cancellation
+is part of asynchronous jobs in milestone 7.
+
+The [[file:../roadmap.org::*6. Share compiled code and isolate deadlines][milestone checks]] cover shared memory, independent stores and
+eviction. A cached Go load through the first scalar result took
+a median 0.685 ms, and synchronous workloads met the 5% budget.
+[[file:../perf/cache.org][Measurements and raw samples]]
+
 * Proposed followups
-
-** 6. Share compiled code and isolate deadlines
-
-Use one compatible engine configuration for reuse and keep the module
-cache bounded by entry count and retained code size. Identify modules
-by their bytes and compatible engine and compilation settings. The cache
-owns references to compiled modules. Instantiation takes its own reference
-and allocates a fresh store, so eviction and source replacement have
-well-defined effects. Use one process-local cache initially. Measure
-cold compilation, warm cache hits, eviction and concurrent load bursts.
-
-A shared engine epoch is a wakeup mechanism. Each active store checks
-its own monotonic deadline and cancellation state. Verify that expiring
-one store leaves another store's work running and that retries and
-unloads reclaim their resources. Preserve the synchronous performance
-budget and target a cached Go load through the first scalar result in
-under 10 ms after the native module is loaded.
 
 ** 7. Submit and cancel asynchronous jobs
 

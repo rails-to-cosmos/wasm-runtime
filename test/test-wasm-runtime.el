@@ -217,6 +217,89 @@
 
 (declare-function wasm--native-live-cores "wasm-runtime-native" ())
 
+(declare-function wasm--native-clear-cache "wasm-runtime-native" ())
+(declare-function wasm--native-cache-info "wasm-runtime-native" ())
+
+(defmacro wasm-test--with-empty-cache (&rest body)
+  (declare (indent 0))
+  `(progn
+     (wasm--ensure-module)
+     (wasm--native-clear-cache)
+     (unwind-protect (progn ,@body)
+       (wasm--native-clear-cache))))
+
+(ert-deftest wasm-test-cache-path-replacement ()
+  (wasm-test--with-empty-cache
+    (let ((file (make-temp-file "cached " nil ".wat"
+                                "(module (func (export \"value\") (result i32) i32.const 41))")))
+      (unwind-protect
+          (wasm-let ((first file) (second file))
+            (should (equal '(1 1 1) (seq-take (wasm--native-cache-info) 3)))
+            (with-temp-file file
+              (insert "(module (func (export \"value\") (result i32) i32.const 42))"))
+            (wasm-let ((edited file))
+              (should (= 42 (wasm-call edited "value")))
+              (should (= 41 (wasm-call first "value")))
+              (should (equal '(1 2 2) (seq-take (wasm--native-cache-info) 3)))))
+        (delete-file file)))))
+
+(ert-deftest wasm-test-cache-evicts-least-recently-used ()
+  (wasm-test--with-empty-cache
+    (let ((file (make-temp-file "cached " nil ".wasm"))
+          (coding-system-for-write 'no-conversion))
+      (unwind-protect
+          (cl-flet ((load-module (value)
+                      (with-temp-file file
+                        (insert wasm-test--header (unibyte-string 0 3 1 ?k value)))
+                      (wasm-let ((core file)))))
+            (wasm-let ((retained wasm-test--file))
+              (dotimes (index 31)
+                (load-module index))
+              (wasm-let ((hit wasm-test--file)))
+              (load-module 31)
+              (should (equal '(1 33 32) (seq-take (wasm--native-cache-info) 3)))
+              (wasm-let ((hit wasm-test--file)))
+              (load-module 0)
+              (should (equal '(2 34 32) (seq-take (wasm--native-cache-info) 3)))
+              (wasm--native-clear-cache)
+              (should (= 0 (wasm-call retained "get")))))
+        (delete-file file)))))
+
+(ert-deftest wasm-test-cache-accounts-for-input-bytes ()
+  (wasm-test--with-empty-cache
+    (let ((file (make-temp-file "cached " nil ".wasm"))
+          (padding (* 11 1024 1024))
+          (coding-system-for-write 'no-conversion))
+      (unwind-protect
+          (progn
+            (dotimes (index 3)
+              (with-temp-file file
+                ;; Custom section with a one-byte name and 11 MiB of padding.
+                (insert wasm-test--header (unibyte-string 0 130 128 192 5 1 (+ ?a index)))
+                (insert-char 0 padding))
+              (wasm-let ((core file))))
+            (let* ((info (wasm--native-cache-info))
+                   (retained (nth 3 info)))
+              (should (equal '(0 3 2) (seq-take info 3)))
+              (should (> retained (* 2 (+ padding 15))))
+              (should (<= retained (* 32 1024 1024)))))
+        (delete-file file)))))
+
+(ert-deftest wasm-test-cache-applies-current-memory-limit ()
+  (wasm-test--with-empty-cache
+    (wasm-let ((core wasm-test--file))
+      (let ((wasm-runtime-memory-pages 0))
+        (should-error (wasm-load wasm-test--file)
+                      :type 'wasm-runtime-error :exclude-subtypes t))
+      (should (equal '(1 1 1) (seq-take (wasm--native-cache-info) 3)))
+      (should (= 0 (wasm-call core "get"))))))
+
+(ert-deftest wasm-test-cache-linked-memory-compiles-once ()
+  (wasm-test--with-empty-cache
+    (wasm-let* ((source wasm-test--file)
+                (writer (wasm-test--path "import.wasm") (list (cons "source" source))))
+      (should (equal '(0 2 2) (seq-take (wasm--native-cache-info) 3))))))
+
 (load (wasm-test--path "reactor-tests.el") nil t)
 
 (ert-deftest wasm-test-wat-import ()

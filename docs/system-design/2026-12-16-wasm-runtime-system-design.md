@@ -5,7 +5,8 @@ The [Lisp interface](../../wasm-runtime.el) loads the
 packages or beside the Lisp file in source checkouts. The module links
 Wasmtime statically and runs synchronously inside Emacs without a
 helper process. Each Lisp handle holds an Emacs user pointer to an
-instance. Unlinked instances get their own store, engine and watchdog.
+instance. Unlinked instances get their own store and watchdog. A
+lazily created Wasmtime engine serves all loads in the Emacs process.
 
 ## Loading and upgrading the native module
 
@@ -32,18 +33,32 @@ against the same size limit before compilation. A syntax error signals
 `wasm-runtime-error` before an instance is created. No temporary file
 or external tool is involved.
 
-Both paths feed the same binary to validation and instantiation.
-For example, the [memory writer](../../README.org) uses its converted
-bytes again when compiled for the counter's engine. The loader releases
-the converted bytes after the load attempt, including on failure.
-Explicit traps keep Wasmtime from installing signal handlers in Emacs.
-The deadline includes file I/O, text conversion and compilation.
-Guest execution, including a start function, uses the store's watchdog.
+Both paths look up the exact binary bytes in a process-local cache
+under the shared engine's configuration. Load `test/core.wat` twice
+with `wasm-load`, then call `add` on the first instance. The second
+instance still returns 0 from `get`. Its load reused compiled code
+and allocated a fresh store. If you edit the file to change an
+instruction, the next load reads and compiles the new binary. The
+first two handles keep running their original code. A malformed edit
+signals a load error and can be corrected and retried at the same path.
+
+The cache retains at most 32 entries and 32 MiB of binary keys and
+Wasmtime compilation images. A hit takes a reference and marks the
+entry most recently used. Inserting a new entry evicts the least
+recently used entries until both limits are satisfied. A compilation
+too large for the cache can still be instantiated. Live instances
+retain their code after eviction. The loader releases the converted
+bytes after the load attempt, including on failure. Explicit traps
+keep Wasmtime from installing signal handlers in Emacs. The deadline
+includes file I/O, text conversion and compilation. Guest execution,
+including a start function, uses the store's watchdog.
+[Cache and loading checks](../../test/test-wasm-runtime.el)
 
 When a module declares a memory import, the native module looks up its
 module name in the supplied alist and resolves the named memory export.
-It compiles the consumer for the provider's engine, then instantiates
-in the provider's store. Wasmtime checks the import's type and limits.
+For the [memory writer](../../README.org), the loader compiles or
+looks up the consumer once and instantiates it in the provider's store.
+Wasmtime checks the import's type and limits on each load.
 Loads without imports still create independent stores.
 
 The provider and its consumers share the same memory and can re-export
@@ -63,15 +78,16 @@ string `axxa` returns 2. A second load starts with separate guest
 state. The [README](../../README.org) shows the build, call and unload.
 
 The Lisp wrapper validates the local file and configured limits and
-passes the path to the native module. The native module compiles the
-binary for a new engine and binds only the WASI Preview 1 imports
-listed below. Each import must be a function with the expected name
-and signature. The module rejects a start section, a `_start` export,
-and a missing or wrongly typed `_initialize` export. The file,
-engine, store and import bindings belong to the native loader until
-it runs `_initialize` under the store's fuel and deadline and hands
+passes the path to the native module. The native module reads the
+binary through the same compilation cache and binds only the WASI
+Preview 1 imports listed below. Each import must be a function with
+the expected name and signature. The module rejects a start section,
+a `_start` export, and a missing or wrongly typed `_initialize` export.
+Each load repeats these checks and runs `_initialize` in a new store
+with the requested memory limit, fuel and deadline before handing
 Emacs the core handle. The core retains ownership of its store
-reference after load. The runtime reserves the initializer by function
+reference after load. Opening the same bytes with `wasm-load` still
+applies the ordinary import rules. The runtime reserves the initializer by function
 identity, including export aliases and returned function references.
 
 | Imports | Behavior |
@@ -98,11 +114,11 @@ and the restricted imports without requiring Go. `make check-go`
 builds the [Go example](../../test/go-reactor/main.go), verifies its
 initializer and calls it with a binary buffer.
 
-On the reference macOS arm64 machine, the experimental Go fixture
-returned its first four-byte result in a median 255.93 ms. Ordinary
-synchronous workloads stayed within 5% of the baseline. The Go
-comparison used a separate experimental WASI prototype for context.
-[Measurements and raw samples](../perf/reactor.org)
+On the reference macOS arm64 machine, a cached Go reactor load
+through the first scalar result took a median 0.685 ms after native
+module setup. A first load with compilation took a median 250.299 ms.
+Existing synchronous workloads stayed within 5% of the M5 baseline.
+[Measurements and raw samples](../perf/cache.org)
 
 ## Tracing a typed call
 
@@ -119,11 +135,17 @@ comparison used a separate experimental WASI prototype for context.
    without allocating a heap buffer. Larger calls allocate one buffer.
    Cleanup releases all temporary roots on success and failure.
 3. The native module sets fuel and the relative epoch deadline, then
-   arms the store's watchdog. The watchdog uses a monotonic clock,
-   advances only its engine's epoch and never calls Emacs. Completion
-   disarms it. Windows uses a native condition variable and performance
-   counter for this watchdog and opens guest paths as UTF-16. Results
-   are returned in declared order.
+   arms the store's watchdog. An expired watchdog advances the shared
+   engine's epoch. A store that sees the advance compares its own
+   deadline with the monotonic clock. For example, a store with time
+   remaining refreshes its epoch threshold and keeps running. The
+   expired store traps and signals `wasm-runtime-timeout`. Its watchdog
+   keeps advancing the epoch at one-millisecond intervals until
+   disarmed, so an epoch refresh racing with the initial wake cannot
+   hide expiry. Windows uses a native condition variable and
+   performance counter for this watchdog and opens guest paths as
+   UTF-16. Results are returned in declared order.
+   [Epoch isolation check](../../test/epoch-isolation.c)
 4. For a leading unibyte buffer, the module checks the store's memory
    limit and the allocator signatures before invoking the allocator.
    It copies the bytes within the validated allocation and passes
@@ -138,7 +160,8 @@ import its memory. Both forms unload cores in reverse order on every
 exit. If the second load fails, the first handle is released before
 the error reaches the caller. The finalizer releases
 unreachable handles. Closing the last handle joins the watchdog and
-releases the store and engine.
+releases the store. The engine and the bounded compiled cache remain
+available for later loads in the same process.
 
 See the [Lisp API and limits](../../README.org), [pinned suites](../../test/README.org)
 and [performance reports](../perf/index.org).

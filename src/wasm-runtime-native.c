@@ -41,7 +41,28 @@ __declspec(dllexport) int emacs_module_init(struct emacs_runtime*);
 
 WASM_MODULE_EXPORT int plugin_is_GPL_compatible;
 
-enum { BYTE_LIMIT = 16 * 1024 * 1024, FUEL_LIMIT = 10000000 };
+enum {
+  BYTE_LIMIT = 16 * 1024 * 1024,
+  FUEL_LIMIT = 10000000,
+  CACHE_ENTRY_LIMIT = 32,
+  CACHE_BYTE_LIMIT = 32 * 1024 * 1024
+};
+
+typedef struct {
+  uint8_t* bytes;
+  size_t size;
+  size_t cost;
+  wasmtime_module_t* module;
+} CachedModule;
+
+// The Emacs thread owns the cache and creates the process-lifetime engine.
+// Watchdogs only advance the shared engine's epoch.
+static wasm_engine_t* engine;
+static CachedModule module_cache[CACHE_ENTRY_LIMIT];
+static size_t cache_count;
+static size_t cache_bytes;
+static uint32_t cache_hits;
+static uint32_t cache_misses;
 
 typedef struct {
   char text[1024];
@@ -62,8 +83,7 @@ typedef struct {
   bool started;
   bool stopping;
   bool armed;
-  struct timespec deadline;
-  wasm_engine_t* engine;
+  struct timespec wake_at;
 } Watchdog;
 
 typedef struct ExternToken {
@@ -75,10 +95,10 @@ typedef struct ExternToken {
 // Cores sharing imports retain one store. Wasmtime owns their instances
 // until the last core releases the store.
 typedef struct {
-  wasm_engine_t* engine;
   wasmtime_store_t* store;
   wasmtime_context_t* context;
   Watchdog timer;
+  struct timespec deadline;
   ExternToken* externrefs;
   size_t memory_limit;
   size_t cores;
@@ -232,7 +252,7 @@ static bool WaitUntil(Watchdog* timer) {
 #ifdef _WIN32
   DWORD wait = INFINITE;
   if (timer->armed) {
-    struct timespec remaining = Remaining(timer->deadline);
+    struct timespec remaining = Remaining(timer->wake_at);
     if (remaining.tv_sec < 0) return true;
     uint64_t millis = (uint64_t)remaining.tv_sec * 1000 +
                       (uint64_t)(remaining.tv_nsec + 999999) / 1000000;
@@ -246,12 +266,12 @@ static bool WaitUntil(Watchdog* timer) {
     return false;
   }
 #ifdef __APPLE__
-  struct timespec remaining = Remaining(timer->deadline);
+  struct timespec remaining = Remaining(timer->wake_at);
   return remaining.tv_sec < 0 ||
          pthread_cond_timedwait_relative_np(&timer->wake, &timer->lock,
                                             &remaining) == ETIMEDOUT;
 #else
-  return pthread_cond_timedwait(&timer->wake, &timer->lock, &timer->deadline) ==
+  return pthread_cond_timedwait(&timer->wake, &timer->lock, &timer->wake_at) ==
          ETIMEDOUT;
 #endif
 #endif
@@ -265,17 +285,18 @@ static void* WatchDeadline(void* data) {
   Watchdog* timer = data;
   LockWatchdog(timer);
   while (!timer->stopping) {
-    if (WaitUntil(timer) && timer->armed && Expired(timer->deadline)) {
-      timer->armed = false;
-      wasmtime_engine_increment_epoch(timer->engine);
+    if (WaitUntil(timer) && timer->armed && Expired(timer->wake_at)) {
+      wasmtime_engine_increment_epoch(engine);
+      // A store resuming after a foreign wake can reset its relative
+      // deadline just after our increment. Keep waking until disarmed.
+      timer->wake_at = MakeDeadline(0.001);
     }
   }
   UnlockWatchdog(timer);
   return 0;
 }
 
-static bool StartWatchdog(Watchdog* timer, wasm_engine_t* engine) {
-  timer->engine = engine;
+static bool StartWatchdog(Watchdog* timer) {
 #ifdef _WIN32
   if (!InitializeCriticalSectionEx(&timer->lock, 0, 0)) return false;
   InitializeConditionVariable(&timer->wake);
@@ -328,6 +349,18 @@ static void StopWatchdog(Watchdog* timer) {
   timer->started = false;
 }
 
+static wasmtime_error_t* CheckEpochDeadline(
+    const wasmtime_context_t* context, void* data, uint64_t* delta,
+    wasmtime_update_deadline_kind_t* kind) {
+  (void)context;
+  Store* owner = data;
+  if (Expired(owner->deadline))
+    return wasmtime_error_new("WebAssembly deadline expired");
+  *delta = 1;
+  *kind = WASMTIME_UPDATE_DEADLINE_CONTINUE;
+  return NULL;
+}
+
 static bool BeginExecution(Store* owner, struct timespec until,
                            Failure* problem) {
   if (!CheckDeadline(until, problem)) return false;
@@ -337,24 +370,24 @@ static bool BeginExecution(Store* owner, struct timespec until,
     CaptureFailure(problem, error, NULL);
     return false;
   }
+  owner->deadline = until;
   Watchdog* timer = &owner->timer;
   LockWatchdog(timer);
   wasmtime_context_set_epoch_deadline(owner->context, 1);
-  timer->deadline = until;
+  timer->wake_at = until;
   timer->armed = true;
   WakeWatchdog(timer);
   UnlockWatchdog(timer);
   return true;
 }
 
-static bool EndExecution(Store* owner, struct timespec until, bool success,
-                         Failure* problem) {
+static bool EndExecution(Store* owner, bool success, Failure* problem) {
   Watchdog* timer = &owner->timer;
   LockWatchdog(timer);
   timer->armed = false;
   WakeWatchdog(timer);
   UnlockWatchdog(timer);
-  return CheckDeadline(until, problem) && success;
+  return CheckDeadline(owner->deadline, problem) && success;
 }
 
 static void ReleaseStore(Store* owner) {
@@ -368,7 +401,6 @@ static void ReleaseStore(Store* owner) {
     owner->externrefs = token->next;
     free(token);
   }
-  if (owner->engine) wasm_engine_delete(owner->engine);
   free(owner);
 }
 
@@ -485,6 +517,11 @@ static Store* NewStore(Failure* problem) {
     return NULL;
   }
   owner->cores = 1;
+  return owner;
+}
+
+static bool EnsureEngine(Failure* problem) {
+  if (engine) return true;
   wasm_config_t* config = wasm_config_new();
   if (config) {
     wasmtime_config_signals_based_traps_set(config, false);
@@ -492,22 +529,63 @@ static Store* NewStore(Failure* problem) {
     wasmtime_config_epoch_interruption_set(config, true);
     // Keep host external references and exclude guest-created GC objects.
     wasmtime_config_wasm_gc_set(config, false);
-    owner->engine = wasm_engine_new_with_config(config);
+    engine = wasm_engine_new_with_config(config);
   }
-  if (!owner->engine) {
-    SetFailure(problem, "Unable to create Wasmtime engine");
-    ReleaseStore(owner);
-    return NULL;
-  }
-  return owner;
+  if (engine) return true;
+  SetFailure(problem, "Unable to create Wasmtime engine");
+  return false;
 }
 
-static wasmtime_module_t* CompileModule(Store* owner, const uint8_t* bytes,
-                                        size_t size, Failure* problem) {
+static void EvictModule(void) {
+  CachedModule* oldest = &module_cache[0];
+  cache_bytes -= oldest->cost;
+  free(oldest->bytes);
+  wasmtime_module_delete(oldest->module);
+  cache_count--;
+  memmove(module_cache, module_cache + 1, cache_count * sizeof(*module_cache));
+}
+
+static void CacheModule(const uint8_t* bytes, size_t size,
+                        wasmtime_module_t* module) {
+  void* start;
+  void* end;
+  wasmtime_module_image_range(module, &start, &end);
+  uintptr_t image_size = (uintptr_t)end - (uintptr_t)start;
+  if (size > CACHE_BYTE_LIMIT || image_size > CACHE_BYTE_LIMIT - size) return;
+  size_t cost = size + image_size;
+  uint8_t* key = malloc(size);
+  if (!key) return;
+  memcpy(key, bytes, size);
+  while (cache_count == CACHE_ENTRY_LIMIT ||
+         cache_bytes > CACHE_BYTE_LIMIT - cost)
+    EvictModule();
+  module_cache[cache_count++] =
+      (CachedModule){key, size, cost, wasmtime_module_clone(module)};
+  cache_bytes += cost;
+}
+
+static wasmtime_module_t* CompileModule(const uint8_t* bytes, size_t size,
+                                        Failure* problem) {
+  if (!EnsureEngine(problem)) return NULL;
+  for (size_t i = cache_count; i > 0; i--) {
+    CachedModule entry = module_cache[i - 1];
+    if (entry.size == size && memcmp(entry.bytes, bytes, size) == 0) {
+      // The end of the array holds the most recently used reference.
+      memmove(module_cache + i - 1, module_cache + i,
+              (cache_count - i) * sizeof(*module_cache));
+      module_cache[cache_count - 1] = entry;
+      cache_hits++;
+      return wasmtime_module_clone(entry.module);
+    }
+  }
+  cache_misses++;
   wasmtime_module_t* module = NULL;
-  wasmtime_error_t* error =
-      wasmtime_module_new(owner->engine, bytes, size, &module);
-  if (error) CaptureFailure(problem, error, NULL);
+  wasmtime_error_t* error = wasmtime_module_new(engine, bytes, size, &module);
+  if (error) {
+    CaptureFailure(problem, error, NULL);
+  } else {
+    CacheModule(bytes, size, module);
+  }
   return module;
 }
 
@@ -544,12 +622,14 @@ static Core* ResolveMemoryImport(emacs_env* env, emacs_value bindings,
 }
 
 static bool InitializeStore(Store* owner, int64_t pages, Failure* problem) {
-  owner->store = wasmtime_store_new(owner->engine, NULL, NULL);
-  if (!owner->store || !StartWatchdog(&owner->timer, owner->engine)) {
+  owner->store = wasmtime_store_new(engine, NULL, NULL);
+  if (!owner->store || !StartWatchdog(&owner->timer)) {
     SetFailure(problem, "Unable to create Wasmtime store or watchdog");
     return false;
   }
   owner->context = wasmtime_store_context(owner->store);
+  wasmtime_store_epoch_deadline_callback(owner->store, CheckEpochDeadline,
+                                         owner, NULL);
   owner->memory_limit = (size_t)pages * 65536;
   wasmtime_store_limiter(owner->store, (int64_t)owner->memory_limit, 65536, 64,
                          16, 1);
@@ -570,11 +650,7 @@ static bool InstantiateModule(Core* guest, wasmtime_module_t* module,
 static bool Instantiate(emacs_env* env, Core* guest, const uint8_t* bytes,
                         size_t size, struct timespec until, int64_t pages,
                         emacs_value bindings, Failure* problem) {
-  Store* owner = NewStore(problem);
-  if (!owner) return false;
-  guest->owner = owner;
-  live_cores++;
-  wasmtime_module_t* module = CompileModule(owner, bytes, size, problem);
+  wasmtime_module_t* module = CompileModule(bytes, size, problem);
   if (!module) return false;
 
   wasm_importtype_vec_t imports;
@@ -592,27 +668,21 @@ static bool Instantiate(emacs_env* env, Core* guest, const uint8_t* bytes,
     if (count > 1) SetFailure(problem, "Only one memory import is supported");
     goto cleanup;
   }
-  if (provider) {
-    wasmtime_module_delete(module);
-    ReleaseStore(owner);
-    owner = provider->owner;
-    guest->owner = owner;
-    owner->cores++;
-    // Wasmtime requires the module and its imports to use the store's engine.
-    module = CompileModule(owner, bytes, size, problem);
-    if (!module) goto cleanup;
-  } else if (!InitializeStore(owner, pages, problem)) {
-    goto cleanup;
-  }
+  Store* owner = provider ? provider->owner : NewStore(problem);
+  if (!owner) goto cleanup;
+  if (provider) owner->cores++;
+  guest->owner = owner;
+  live_cores++;
+  if (!provider && !InitializeStore(owner, pages, problem)) goto cleanup;
 
   if (BeginExecution(owner, until, problem)) {
     ok = InstantiateModule(guest, module, count ? &memory : NULL, count,
                            problem);
-    ok = EndExecution(owner, until, ok, problem);
+    ok = EndExecution(owner, ok, problem);
   }
 
 cleanup:
-  if (module) wasmtime_module_delete(module);
+  wasmtime_module_delete(module);
   if (provider) wasmtime_extern_delete(&memory);
   return ok;
 }
@@ -1055,7 +1125,7 @@ static bool InstantiateReactor(Core* guest, const uint8_t* bytes, size_t size,
   if (!owner) return false;
   guest->owner = owner;
   live_cores++;
-  wasmtime_module_t* module = CompileModule(owner, bytes, size, problem);
+  wasmtime_module_t* module = CompileModule(bytes, size, problem);
   if (!module) return false;
   bool ok = false;
   if (HasStartSection(bytes, size)) {
@@ -1076,7 +1146,7 @@ static bool InstantiateReactor(Core* guest, const uint8_t* bytes, size_t size,
       if (i == count && BeginExecution(owner, until, problem)) {
         ok = InstantiateModule(guest, module, resolved, count, problem) &&
              RunInitializer(guest, problem);
-        ok = EndExecution(owner, until, ok, problem);
+        ok = EndExecution(owner, ok, problem);
       }
     }
     free(resolved);
@@ -1455,7 +1525,7 @@ static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
                                      output, nresults, bytes, size, &problem)
                      : Run(guest, &function, values, count, output, nresults,
                            &problem);
-      ok = EndExecution(guest->owner, until, ok, &problem);
+      ok = EndExecution(guest->owner, ok, &problem);
     }
   }
   free(bytes);
@@ -1488,6 +1558,28 @@ static emacs_value CountCores(emacs_env* env, ptrdiff_t nargs,
   return env->make_integer(env, live_cores);
 }
 
+static emacs_value ClearCache(emacs_env* env, ptrdiff_t nargs,
+                              emacs_value* args, void* data) {
+  (void)nargs;
+  (void)args;
+  (void)data;
+  while (cache_count) EvictModule();
+  cache_hits = 0;
+  cache_misses = 0;
+  return env->intern(env, "nil");
+}
+
+static emacs_value CacheInfo(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
+                             void* data) {
+  (void)nargs;
+  (void)args;
+  (void)data;
+  emacs_value counters[] = {
+      env->make_integer(env, cache_hits), env->make_integer(env, cache_misses),
+      env->make_integer(env, cache_count), env->make_integer(env, cache_bytes)};
+  return env->funcall(env, env->intern(env, "list"), 4, counters);
+}
+
 static emacs_value ModuleAbi(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
                              void* data) {
   (void)nargs;
@@ -1514,5 +1606,7 @@ WASM_MODULE_EXPORT int emacs_module_init(struct emacs_runtime* runtime) {
   Bind(env, "wasm--native-call", 4, emacs_variadic_function, CallCore);
   Bind(env, "wasm--native-unload", 1, 1, UnloadCore);
   Bind(env, "wasm--native-live-cores", 0, 0, CountCores);
+  Bind(env, "wasm--native-clear-cache", 0, 0, ClearCache);
+  Bind(env, "wasm--native-cache-info", 0, 0, CacheInfo);
   return Pending(env) ? 1 : 0;
 }

@@ -63,4 +63,27 @@ MinGW compiler syntax check. The Windows runtime remains untested for
 this milestone.
 
 The [[file:perf/reactor.org][measured synchronous workloads]] stayed within the 5% budget.
-Milestones 6–11 are proposed in the [[file:proposals/go-wasm.org::*Proposed followups][Go WebAssembly proposal]].
+
+* DONE 6. Share compiled code and isolate deadlines
+
+- [X] Share one Wasmtime engine and bound the byte-keyed compiled cache
+  by entry count and retained code size.
+- [X] Verify cache identity, eviction, independent stores and shared
+  memory against the existing load rules.
+- [X] Verify that a deadline wake leaves work in other stores running.
+- [X] Measure cold, cached and evicted loads and concurrent load bursts.
+- [X] Check the 10 ms cached Go load target and the 5% synchronous budget.
+
+macOS arm64 and Linux arm64 passed all 70 ERT cases, the native
+deadline isolation regression, staged package installation and
+calls to a real Go reactor. macOS also passed formatting and all
+five downstream CSV WASM tests. All nine targeted macOS mutations
+triggered test failures. Windows x86-64 passed a MinGW syntax check
+for the runtime and epoch test. The Windows runtime remains untested.
+
+The macOS [[file:perf/cache.org][matched workloads]] met both targets.
+A cached Go load through the first scalar result took a median
+0.685 ms. The largest increase on the eight existing synchronous
+workloads was 1.19%.
+
+Milestones 7–11 are proposed in the [[file:proposals/go-wasm.org::*Proposed followups][Go WebAssembly proposal]].

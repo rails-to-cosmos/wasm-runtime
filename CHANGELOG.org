@@ -2,6 +2,14 @@
 
 * Unreleased
 
+* 0.8.0.0.20261219.0
+
+** Changed
+
+- Ordinary and reactor loads reuse compiled WebAssembly in a bounded
+  process-local cache. Each unlinked instance has its own store and
+  deadline.
+
 * 0.8.0.0.20261218.0
 
 ** Added
