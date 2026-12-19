@@ -3,10 +3,10 @@
 (require 'ert)
 (require 'wasm-runtime)
 
-(defun wasm-test-await (job)
+(defun wasm-test-await (job &optional poll)
   (let ((until (time-add (current-time) 5))
         result)
-    (while (and (not (setq result (wasm-poll job)))
+    (while (and (not (setq result (funcall (or poll #'wasm-poll) job)))
                 (time-less-p (current-time) until))
       (sleep-for 0.001))
     result))
@@ -32,4 +32,12 @@
                                                        (make-string i ?x)))))
           (should (equal '((ok 0) (ok 1) (ok 2) (ok 3))
                          (mapcar #'wasm-test-await jobs))))
-      (wasm-pool-close pool))))
+      (wasm-pool-close pool)))
+  (let ((map (wasm-pool-map file 2 "count_x"
+                           [("x") ("") ("axxx") ("x") ("a") ("xxx") ("xx")])))
+    (unwind-protect
+        (progn
+          (should (equal (cl-loop repeat 7 collect (wasm-test-await map #'wasm-map-poll))
+                         '((ok 1) (ok 0) (ok 3) (ok 1) (ok 0) (ok 3) (ok 2))))
+          (should (eq (wasm-map-poll map) :done)))
+      (wasm-map-cancel map))))

@@ -100,6 +100,16 @@
                   (sleep-for 0.001))
                 (should (equal '(ok 1) result)))
             (wasm-pool-close pool)))
+        (let ((map (wasm-pool-map "test/pool.wasm" 2 "get" [nil nil nil]))
+              (until (time-add (current-time) 5)))
+          (unwind-protect
+              (dotimes (index 4)
+                (let (result)
+                  (while (and (not (setq result (wasm-map-poll map)))
+                              (time-less-p (current-time) until))
+                    (sleep-for 0.001))
+                  (should (equal (if (= index 3) :done '(ok 1)) result))))
+            (wasm-map-cancel map)))
         ;; An upgraded wrapper must never silently call the already loaded module.
         (let ((wasm--expected-module-abi (1+ wasm--expected-module-abi)))
           (wasm-test--diagnostic "restart"))

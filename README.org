@@ -166,11 +166,7 @@ down when it exits. See the [[file:docs/system-design/2026-12-16-wasm-runtime-sy
 
 * Run independent Go jobs on multiple cores
 
-This example requires wasm-runtime 0.10.0 or later. If the default
-branch or ELPA archive still carries an older version, build from a
-checkout containing the pool API, such as =feature/reactor-pool=
-while development is on that branch. Run =make native= to use that
-checkout or =make dist= to build an installable tarball.
+This example requires wasm-runtime 0.10.0 or later.
 
 Build =/tmp/go-reactor.wasm= as above. Submit one independent byte
 count to each worker. The worker index starts at zero. A job's result
@@ -210,6 +206,44 @@ compiled reactor and memory limit retained at pool creation.
 =wasm-pool-close= cancels unfinished pool jobs and joins its workers.
 Call =wasm-shutdown= to close every pool and stop the default worker.
 See the [[file:docs/system-design/2026-12-16-wasm-runtime-system-design.md][pool walkthrough]].
+
+* Read independent results in input order
+
+Build the [[file:test/go-reactor/main.go][Go fixture]] as above and use a checkout with
+=wasm-pool-map=. Each request is an argument list for the same
+export. Here two workers count the letter =x= in three strings.
+The first and third requests have the same input.
+
+#+begin_src emacs-lisp
+(let ((map (wasm-pool-map "/tmp/go-reactor.wasm" 2 "count_x"
+                          '(("axxa") ("xxx") ("axxa"))))
+      results next)
+  (unwind-protect
+      (progn
+        (while (not (eq (setq next (wasm-map-poll map)) :done))
+          (if next (push next results) (sleep-for 0.001)))
+        (nreverse results))
+    (wasm-map-cancel map)))
+;; => ((ok 2) (ok 3) (ok 2))
+#+end_src
+
+The example waits for all results. In an interactive command, keep
+the map and poll it from a timer. A poll returns =nil= while the next
+result is pending. Each success consumes one input position, including
+=(ok nil)= for a void export. Stop polling at =:done=.
+
+A map creates its own pool synchronously. Each worker keeps its guest
+state, so use independent requests. Keep the input list or vector,
+argument lists and byte strings unchanged until the map finishes.
+Polling drives submission. At most one job per worker waits for you
+to read its result. A slow first call can therefore leave other
+workers idle.
+
+Keep results already read. A job failure ends the stream with
+=(error MESSAGE)=, =(timeout MESSAGE)= or =(cancelled)=. Submission
+errors signal a Lisp error. Call =wasm-map-cancel= to stop early,
+discard unread results and release the workers. See the
+[[file:docs/system-design/2026-12-16-wasm-runtime-system-design.md][ordered map walkthrough]] for recovery.
 
 * Count a byte
 

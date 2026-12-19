@@ -122,4 +122,20 @@ The [[file:perf/pool.org][pool measurements]] show 3.998× throughput on four wo
 with resident input and 2.926× when copying input on each call.
 The pooled synchronous measurements met the 5% regression budget.
 
-Milestones 9–11 are proposed in the [[file:proposals/go-wasm.org::*Proposed followups][Go WebAssembly proposal]].
+* DONE 9. Return ordered map results
+
+- [X] Preserve input order for duplicate requests and skewed runtimes.
+- [X] Bound unread jobs and results by the number of workers.
+- [X] Verify partial failures, cancellation and recovery under load.
+- [X] Measure ordered throughput and recheck the synchronous budget.
+
+On macOS and Linux arm64, 94 ERT cases, native checks, clean package
+installation and Go integration passed. On macOS, all 15 documentation
+examples passed from source and after installation. Eleven independent
+cases passed and the permanent suite detected all 12 targeted mutations.
+
+The [[file:perf/ordered-map.org][ordered map benchmark]] measured 2.90× throughput with four workers
+on copied 32 KiB requests. All eight synchronous workloads stayed
+within the 5% regression budget.
+
+Milestones 10–11 are proposed in the [[file:proposals/go-wasm.org::*Proposed followups][Go WebAssembly proposal]].

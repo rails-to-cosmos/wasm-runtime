@@ -2,6 +2,11 @@
 
 * Unreleased
 
+** Added
+
+- Run independent reactor calls with =wasm-pool-map=. Read results in
+  input order with =wasm-map-poll= or stop early with =wasm-map-cancel=.
+
 * 0.10.0.0.20261219.0
 
 ** Added

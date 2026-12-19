@@ -1,5 +1,6 @@
 #+title: Performance reports
 
+- [[file:ordered-map.org][Ordered Go results and synchronous call costs]]
 - [[file:pool.org][Go reactor pool throughput and memory]]
 - [[file:jobs.org][Background jobs and Emacs input latency]]
 - [[file:cache.org][Shared compilation cache and deadlines]]

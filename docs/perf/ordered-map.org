@@ -1,0 +1,58 @@
+#+title: Ordered Go results and synchronous call costs
+#+date: 2026-12-19
+
+* Ordered calls
+
+Four workers processed 384 independent requests in 93.403 ms,
+compared with 270.658 ms for one worker. This 2.90× speedup includes
+creating the pool from cached code, copying 32 KiB per request,
+polling in input order, checking each checksum and closing the pool.
+A consumer that polls from a timer adds its own delay. A slow request
+can hold up every subsequent result.
+
+The [[file:pool/ordered-map.el][driver]] uses the [[file:pool.org::*Reproduce the pool comparison][M8 Go fixture and build command]]. Run the
+following from the project root after building the fixture and native
+module. The driver alternates which width runs first. Exclude trial
+zero to warm the compilation cache. Times are milliseconds.
+
+#+begin_src sh
+emacs -Q --batch -L . -l docs/perf/pool/ordered-map.el "$guest/go.wasm"
+#+end_src
+
+| Trial | One worker | Four workers |
+|-------+------------+--------------|
+|     0 |    526.764 |       89.609 |
+|     1 |    268.482 |       88.363 |
+|     2 |    269.084 |       99.432 |
+|     3 |    273.259 |       93.282 |
+|     4 |    278.044 |      109.203 |
+|     5 |    272.231 |       93.523 |
+|     6 |    267.225 |       86.068 |
+
+* Synchronous regression check
+
+Compare =86791ad= with the M9 Lisp source on an Apple M3 Pro,
+macOS arm64, Emacs 31.2, Go 1.27.2 and Wasmtime 51.0.0. Both
+checkouts used the same native module built with =-O3=. Run these
+commands in each checkout for four pairs, alternating which checkout
+runs first. The [[file:pool/ordered-sync.csv][samples]] exclude an earlier run that may have overlapped
+with other tests. Drop trial zero from each process and take the
+median of the remaining 24 samples per workload in microseconds.
+All eight workloads stayed within the 5% regression budget.
+
+#+begin_src sh
+emacs -Q --batch -L . -l docs/perf/bench.el
+emacs -Q --batch -L . -l docs/perf/extended.el
+emacs -Q --batch -L . -l docs/perf/wat-load.el test/core.wat
+#+end_src
+
+| Workload | M8 (µs) | M9 (µs) | Change |
+|----------+---------+---------+--------|
+| Load | 53.480 | 52.175 | -2.44% |
+| Scalar | 1.976 | 2.015 | +2.00% |
+| Bytes | 10.085 | 10.165 | +0.79% |
+| Multi | 2.072 | 2.086 | +0.68% |
+| Float | 2.224 | 2.213 | -0.49% |
+| Reference | 2.323 | 2.325 | +0.11% |
+| Linked | 128.250 | 132.653 | +3.43% |
+| WAT | 105.388 | 102.463 | -2.78% |

@@ -391,10 +391,10 @@
                   :exclude-subtypes t)))
 
 
-(defun wasm-test--await-job (job)
+(defun wasm-test--await-job (job &optional poll)
   (let ((until (time-add (current-time) 5))
         result)
-    (while (and (not (setq result (wasm-poll job)))
+    (while (and (not (setq result (funcall (or poll #'wasm-poll) job)))
                 (time-less-p (current-time) until))
       (sleep-for 0.001))
     (should result)
@@ -663,5 +663,100 @@
     (wasm-test--forget-pool)
     (garbage-collect)
     (should (= baseline (wasm--native-live-cores)))))
+
+(ert-deftest wasm-test-map-orders-skewed-results-and-bounds-its-window ()
+  (let (submitted ready-first)
+    (cl-letf (((symbol-function 'wasm-pool-create)
+               (lambda (_file workers) (should (= workers 2)) 'pool))
+              ((symbol-function 'wasm-pool-close) #'ignore)
+              ((symbol-function 'wasm-pool-submit)
+               (lambda (_pool slot _export arg)
+                 (push (list slot arg) submitted)
+                 arg))
+              ((symbol-function 'wasm-poll)
+               (lambda (job)
+                 (when (or (/= job 7) ready-first) (list 'ok job)))))
+      (let ((map (wasm-pool-map "pool.wasm" 2 "export" '((7) (4) (4) (9) (2)))))
+        (should-not (wasm-map-poll map))
+        (should-not (wasm-map-poll map))
+        (should (equal (reverse submitted) '((0 7) (1 4))))
+        (setq ready-first t)
+        (should (equal (wasm-map-poll map) '(ok 7)))
+        (should (equal (car submitted) '(0 4)))
+        (should (equal (cl-loop repeat 4 collect (wasm-map-poll map))
+                       '((ok 4) (ok 4) (ok 9) (ok 2))))
+        (should (eq (wasm-map-poll map) :done))))))
+
+(ert-deftest wasm-test-map-retains-submission-timeout ()
+  (let ((wasm-runtime-timeout 2)
+        timeouts)
+    (cl-letf (((symbol-function 'wasm-pool-create) (lambda (_file _count) 'pool))
+              ((symbol-function 'wasm-pool-close) #'ignore)
+              ((symbol-function 'wasm-pool-submit)
+               (lambda (&rest _)
+                 (push wasm-runtime-timeout timeouts)
+                 'job))
+              ((symbol-function 'wasm-poll) (lambda (_job) '(ok 1))))
+      (let ((map (wasm-pool-map "pool.wasm" 1 "get" '(nil nil))))
+        (let ((wasm-runtime-timeout 3))
+          (should (equal (wasm-map-poll map) '(ok 1))))
+        (should (equal timeouts '(2.0 2.0)))
+        (wasm-map-cancel map)))))
+
+(ert-deftest wasm-test-map-rejects-improper-input-and-releases-failed-create ()
+  (let* ((file (wasm-test--path "pool.wasm"))
+         (cycle (list nil)))
+    (setcdr cycle cycle)
+    (should-error (wasm-pool-map file 2 "get" cycle) :type 'wasm-runtime-error)
+    (should-error (wasm-pool-map file 8 "get" [nil malformed nil nil nil nil nil nil])
+                  :type 'wasm-runtime-error)
+    (wasm-pool-close (wasm-pool-create file 8))))
+
+(ert-deftest wasm-test-map-returns-successes-before-refill-error ()
+  (let ((map (wasm-pool-map (wasm-test--path "pool.wasm") 2
+                           "get" [nil nil malformed nil])))
+    (unwind-protect
+        (progn
+          (should (equal (wasm-test--await-job map #'wasm-map-poll) '(ok 1)))
+          (should (equal (wasm-test--await-job map #'wasm-map-poll) '(ok 1)))
+          (should-error (wasm-map-poll map) :type 'wasm-runtime-error)
+          (should (eq (wasm-map-poll map) :done)))
+      (wasm-map-cancel map))))
+
+(ert-deftest wasm-test-map-returns-timeout-before-discarding-later-jobs ()
+  (let* ((wasm-runtime-timeout 1.0)
+         (map (wasm-pool-map (wasm-test--path "pool.wasm") 2
+                            "spin" '(nil nil nil))))
+    (unwind-protect
+        (progn
+          (should (eq (car (wasm-test--await-job map #'wasm-map-poll)) 'timeout))
+          (should (eq (wasm-map-poll map) :done)))
+      (wasm-map-cancel map))))
+
+(ert-deftest wasm-test-map-cancel-releases-backpressured-pool ()
+  (let* ((file (wasm-test--path "pool.wasm"))
+         (map (wasm-pool-map file 8 "spin" (make-list 9 nil))))
+    (unwind-protect
+        (progn
+          (wasm-map-cancel map)
+          (should (eq (wasm-map-poll map) :done))
+          (wasm-pool-close (wasm-pool-create file 8)))
+      (wasm-map-cancel map))))
+
+(ert-deftest wasm-test-map-quit-during-poll-releases-pool ()
+  (let* ((file (wasm-test--path "pool.wasm"))
+         (map (wasm-pool-map file 8 "get" (make-list 9 nil))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'wasm-poll) (lambda (_job) (signal 'quit nil))))
+          (let (interrupted)
+            (condition-case nil (wasm-map-poll map) (quit (setq interrupted t)))
+            (should interrupted))
+          (should (eq (wasm-map-poll map) :done))
+          (wasm-pool-close (wasm-pool-create file 8)))
+      (wasm-map-cancel map))))
+
+(ert-deftest wasm-test-map-empty-finishes-without-opening-pool ()
+  (should (eq (wasm-map-poll (wasm-pool-map "missing.wasm" 2 "get" []))
+              :done)))
 
 ;;; test-wasm-runtime.el ends here

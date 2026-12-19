@@ -282,6 +282,112 @@ reload the affected cores or reset the pool worker before making more calls."
   (wasm--ensure-module)
   (wasm--native-cancel job))
 
+(cl-defstruct (wasm--map (:constructor wasm--make-map))
+  pool export timeout requests length jobs (head 0))
+
+(defun wasm--map-submit (map position slot)
+  "Submit MAP's request at POSITION to worker SLOT."
+  (let* ((requests (wasm--map-requests map))
+         (args (if (vectorp requests) (aref requests position) (car requests)))
+         (wasm-runtime-timeout (wasm--map-timeout map)))
+    (unless (proper-list-p args)
+      (signal 'wasm-runtime-error '("Expected a proper list of job arguments")))
+    (aset (wasm--map-jobs map) slot
+          (apply #'wasm-pool-submit (wasm--map-pool map) slot
+                 (wasm--map-export map) args))
+    (when (consp requests)
+      (setf (wasm--map-requests map) (cdr requests)))))
+
+(defun wasm-pool-map (file workers export requests)
+  "Run EXPORT on REQUESTS in a private reactor pool and return a map.
+Each request is a proper list of arguments for `wasm-pool-submit'.
+REQUESTS can be a proper list or vector.  Keep it and its arguments
+unchanged until the map finishes.  Exports must produce their results
+independently of worker identity and previous requests.
+Open up to WORKERS fresh instances of FILE, with at most eight
+workers.  Empty requests return a finished map without loading FILE.
+Pool creation and initial submission are synchronous.  Later
+submissions use the timeout configured here.  Use `wasm-map-poll' to
+read ordered results and `wasm-map-cancel' to abandon the map."
+  (let ((length (if (vectorp requests) (length requests) (proper-list-p requests))))
+    (unless length
+      (signal 'wasm-runtime-error '("Expected a proper list or vector of requests")))
+    (unless (and (integerp workers) (<= 1 workers 8))
+      (signal 'wasm-runtime-error '("Expected one to eight workers")))
+    (unless (stringp export)
+      (signal 'wasm-runtime-error '("Expected an export name string")))
+    (if (zerop length)
+        (wasm--make-map)
+      (let* ((count (min length workers))
+             (map (wasm--make-map :export (copy-sequence export)
+                                  :timeout (wasm--timeout)
+                                  :requests requests :length length
+                                  :jobs (make-vector count nil)))
+             ready)
+        (unwind-protect
+            (progn
+              ;; Record ownership even when a quit arrives during pool creation.
+              (let ((inhibit-quit t))
+                (setf (wasm--map-pool map) (wasm-pool-create file count)))
+              (dotimes (slot count) (wasm--map-submit map slot slot))
+              (setq ready t)
+              map)
+          (unless ready (wasm-map-cancel map)))))))
+
+(defun wasm-map-poll (map)
+  "Read the next result from MAP in input order.
+Return nil while the next result is pending or :done when MAP has
+finished.  Otherwise return a terminal result in `wasm-poll' format.
+After an unsuccessful result, close the pool and discard later work.
+A refill submission error is signalled at its input position after
+earlier results.  A nonlocal exit closes the pool.
+Each consumed success makes room for one more request.  At most one
+unread job is retained per worker.  Polling does not wait for a result,
+but may submit a job or join workers during cleanup."
+  (if (not (wasm--map-pool map))
+      :done
+    (let (returned)
+      (unwind-protect
+          (prog1
+              (let* ((head (wasm--map-head map))
+                     (jobs (wasm--map-jobs map))
+                     (slot (% head (length jobs)))
+                     (refill (+ head (length jobs)))
+                     (job (aref jobs slot))
+                     (result (if (consp job) (signal (car job) (cdr job))
+                               (wasm-poll job))))
+                (when result
+                  (aset jobs slot nil)
+                  (cl-incf (wasm--map-head map))
+                  (cond
+                   ((or (not (eq (car result) 'ok))
+                        (= (wasm--map-head map) (wasm--map-length map)))
+                    (wasm-map-cancel map))
+                   ((< refill (wasm--map-length map))
+                    (condition-case problem
+                        (wasm--map-submit map refill slot)
+                      (error
+                       ;; Deliver earlier results before raising this error.
+                       (aset jobs slot problem)
+                       (setf (wasm--map-length map) (1+ refill)
+                             (wasm--map-requests map) nil))))))
+                result)
+            (setq returned t))
+        (unless returned (wasm-map-cancel map))))))
+
+(defun wasm-map-cancel (map)
+  "Close MAP and discard unread results and pending requests.
+After cancellation `wasm-map-poll' returns :done.  This operation
+joins all of MAP's workers and is safe to repeat."
+  (let ((pool (wasm--map-pool map))
+        (inhibit-quit t))
+    (when pool
+      (wasm-pool-close pool)
+      (setf (wasm--map-pool map) nil
+            (wasm--map-requests map) nil
+            (wasm--map-jobs map) nil)))
+  nil)
+
 (defun wasm-shutdown ()
   "Cancel outstanding jobs, close pools and release all queue slots.
 Existing job handles keep their terminal results.  A later submission

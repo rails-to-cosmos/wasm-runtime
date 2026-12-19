@@ -255,3 +255,45 @@ from one to four workers reduced elapsed time from 237.949 to
 59.521 ms. Copying the input for every request took 280.636 and
 95.925 ms respectively. The [pool tests](../../test/test-wasm-runtime.el)
 exercise cancellation, reset and closing a pool with retained handles.
+
+## Reading parallel results in input order
+
+You have the [Go fixture](../../test/go-reactor/main.go) on disk and
+two free workers. In the [ordered count example](../../README.org),
+you call `wasm-pool-map` with `count_x` and three argument lists
+containing `axxa`, `xxx` and `axxa`. Polling returns the counts
+`(ok 2)`, `(ok 3)`, `(ok 2)`, then `:done`. The two copies of
+`axxa` have distinct positions.
+
+[Emacs Lisp](../../wasm-runtime.el) opens a private pool of two
+workers and submits positions 0 and 1 before returning the map.
+It uses at most as many workers as requests. Empty input produces
+a finished map without loading a file. The caller owns the input
+sequence and must leave it and its arguments unchanged. Each job
+copies its own input at submission. The map captures the timeout
+at creation and each job's clock starts when submitted.
+
+Suppose worker 1 finishes first. Its result waits in its native job.
+A poll checks only position 0 and returns `nil` while that job runs.
+No third job can start yet. When you read position 0, the map reuses
+worker 0 for position 2. The next poll delivers position 1 even if
+position 2 has finished. The last result closes the pool. A timer
+can drive these polls. If you stop polling, submissions stop too.
+
+| What changes in the example | What you observe |
+|---|---|
+| The second argument list is invalid | Initial submission signals an error and closes the pool before returning a map. |
+| The third argument list is invalid | The first two counts are still readable. Polling position 2 signals the submission error and closes the pool. |
+| The second job traps, times out or is cancelled | After the first count, you receive the terminal job result once. Later work is discarded. Further polls return `:done`. |
+| You call `wasm-map-cancel` while waiting for position 0 | Both workers stop, unread results are discarded and the next poll returns `:done`. Other pools continue. |
+
+Use `unwind-protect` to cancel on early exit. Closing a map joins its
+workers synchronously. Results already returned belong to the caller.
+Retry by starting another map with the remaining independent inputs.
+The [map tests](../../test/test-wasm-runtime.el) exercise the window
+and cleanup. The [Go check](../../test/go-reactor/check.el) verifies
+byte transfers against a compiled reactor.
+
+The [ordered map benchmark](../perf/ordered-map.org) processed 384
+copied 32 KiB requests in 270.658 ms with one worker and 93.403 ms
+with four. Each input required the same amount of arithmetic.

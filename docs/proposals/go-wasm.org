@@ -130,16 +130,16 @@ throughput of one on 384 resident 32 KiB requests, exceeding the 3×
 target. The [[file:../perf/pool.org][performance report]] includes startup, input distribution,
 copied results and peak memory.
 
+* 9. Return ordered map results
+
+The [[file:../../README.org::*Read independent results in input order][ordered map example]] runs one export on independent argument lists.
+Each worker holds at most one unread job. Polling consumes results
+in input order and submits more work as positions become available.
+A failed job ends the stream after earlier results. Cancelling a map
+discards unread results and closes its private pool. See the
+[[file:../system-design/2026-12-16-wasm-runtime-system-design.md][walkthrough]] for submission errors and recovery.
+
 * Proposed followups
-
-** 9. Return ordered map results
-
-Submit a sequence of independent requests to the pool and preserve input
-order in the returned sequence. Assign each input a position and retain
-completed results within a bounded window. Define partial failure and
-cancellation behavior before exposing the operation. Verify ordering
-with deliberately skewed task lengths, as well as duplicate inputs,
-failures and cancellation under backpressure.
 
 ** 10. Transfer batches
 
