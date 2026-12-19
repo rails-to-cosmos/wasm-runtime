@@ -2,6 +2,15 @@
 
 * Unreleased
 
+* 0.10.0.0.20261219.0
+
+** Added
+
+- Open a bounded reactor pool with =wasm-pool-create= and submit
+  independent jobs to indexed workers with =wasm-pool-submit=.
+  Reset worker state with =wasm-pool-reset= and release the pool with
+  =wasm-pool-close=.
+
 * 0.9.0.0.20261219.0
 
 ** Added

@@ -1,6 +1,6 @@
 ;;; wasm-runtime.el --- Run WebAssembly in Wasmtime -*- lexical-binding: t -*-
 
-;; Version: 0.9.0.0.20261219.0
+;; Version: 0.10.0.0.20261219.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 
@@ -37,6 +37,10 @@ A linked instance inherits its provider's store limit."
 (declare-function wasm--native-unload "wasm-runtime-native" (core))
 
 (declare-function wasm--native-submit "wasm-runtime-native" (core export timeout bytes &rest args))
+(declare-function wasm--native-pool-create "wasm-runtime-native" (file timeout pages workers))
+(declare-function wasm--native-pool-submit "wasm-runtime-native" (pool index export timeout bytes &rest args))
+(declare-function wasm--native-pool-reset "wasm-runtime-native" (pool index timeout))
+(declare-function wasm--native-pool-close "wasm-runtime-native" (pool))
 (declare-function wasm--native-poll "wasm-runtime-native" (job))
 (declare-function wasm--native-cancel "wasm-runtime-native" (job))
 (declare-function wasm--native-shutdown "wasm-runtime-native" ())
@@ -52,7 +56,7 @@ A linked instance inherits its provider's store limit."
     (if (file-directory-p native) native wasm--runtime-directory))
   "Directory containing the Wasmtime dynamic module.")
 
-(defconst wasm--expected-module-abi 2
+(defconst wasm--expected-module-abi 3
   "Native module ABI required by this Lisp interface.")
 
 (defvar wasm--loaded-native-directory nil
@@ -188,8 +192,9 @@ returned instance."
               '("Native module lacks reactor support. Reinstall the package and restart Emacs.")))
     (wasm--native-load-reactor path (wasm--timeout) wasm-runtime-memory-pages)))
 
-(defmacro wasm--invoke (invoke core export args)
-  "Marshal ARGS for native function INVOKE on CORE and EXPORT."
+(defmacro wasm--invoke (invoke core export args &rest prefix)
+  "Marshal ARGS for native function INVOKE on CORE and EXPORT.
+Insert PREFIX arguments between CORE and EXPORT."
   (let ((bytes (make-symbol "bytes"))
         (encoded (make-symbol "encoded")))
     `(progn
@@ -203,7 +208,7 @@ returned instance."
                  ;; Dynamic modules copy Lisp strings through a UTF-8 API.
                  (decode-coding-string ,bytes 'iso-latin-1-unix))))
          (wasm--ensure-module)
-         (apply ,invoke ,core ,export (wasm--timeout) ,encoded ,args)))))
+         (apply ,invoke ,core ,@prefix ,export (wasm--timeout) ,encoded ,args)))))
 
 (defun wasm-call (core export &rest args)
   "Call EXPORT on CORE with ARGS.
@@ -223,9 +228,44 @@ values use the same representation as in `wasm-call'.
 A single native worker executes jobs in submission order.  Submission
 signals an error when the store is busy or 16 jobs remain outstanding.
 The time limit starts at submission.  Use `wasm-poll' to read the result."
-  (when (and (stringp (car args)) (> (length (car args)) (* 1024 1024)))
-    (signal 'wasm-runtime-error '("Job byte buffer exceeds 1 MiB")))
+  (wasm--check-job-bytes args)
   (wasm--invoke #'wasm--native-submit core export args))
+
+(defun wasm--check-job-bytes (args)
+  "Check the size limit of an optional leading buffer in ARGS."
+  (when (and (stringp (car args)) (> (length (car args)) (* 1024 1024)))
+    (signal 'wasm-runtime-error '("Job byte buffer exceeds 1 MiB"))))
+
+(defun wasm-pool-create (file workers)
+  "Load a restricted reactor FILE into a pool of WORKERS.
+Each worker owns a fresh instance.  Up to eight pool workers can
+exist across all pools.  Creation is synchronous."
+  (wasm--check-memory-limit)
+  (let ((path (wasm--local-module-path file)))
+    (wasm--ensure-module)
+    (wasm--native-pool-create path (wasm--timeout)
+                              wasm-runtime-memory-pages workers)))
+
+(defun wasm-pool-submit (pool index export &rest args)
+  "Submit EXPORT with ARGS to worker INDEX in POOL.
+INDEX counts from zero.  Argument and result conventions match
+`wasm-submit'.  A busy worker rejects submission.  Choose independent
+work for different workers and use `wasm-poll' to read each result."
+  (wasm--check-job-bytes args)
+  (wasm--invoke #'wasm--native-pool-submit pool export args index))
+
+(defun wasm-pool-reset (pool index)
+  "Replace POOL's idle worker instance at INDEX with fresh state.
+Reinitialize the reactor from the retained compiled module.  Reset
+is synchronous and required after a running job is interrupted."
+  (wasm--ensure-module)
+  (wasm--native-pool-reset pool index (wasm--timeout)))
+
+(defun wasm-pool-close (pool)
+  "Cancel POOL's jobs, join its workers and release their stores.
+Repeated calls are safe.  Retained job handles keep their results."
+  (wasm--ensure-module)
+  (wasm--native-pool-close pool))
 
 (defun wasm-poll (job)
   "Return JOB's result, or nil while it is queued or running.
@@ -238,12 +278,12 @@ continues to return the same result."
 (defun wasm-cancel (job)
   "Request cancellation of JOB and return t if accepted.
 Poll for acknowledgement.  If cancellation interrupts execution,
-unload the affected cores and load fresh ones before making more calls."
+reload the affected cores or reset the pool worker before making more calls."
   (wasm--ensure-module)
   (wasm--native-cancel job))
 
 (defun wasm-shutdown ()
-  "Cancel outstanding jobs, wait for the worker and free its queue slots.
+  "Cancel outstanding jobs, close pools and release all queue slots.
 Existing job handles keep their terminal results.  A later submission
 starts a new worker."
   (when (eql wasm--loaded-native-abi wasm--expected-module-abi)

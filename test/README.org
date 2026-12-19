@@ -95,7 +95,7 @@ command unchanged into =test/spec/=. The suite table in
 
 #+begin_src sh
 for file in branch.wat native.wat vector.wat values.wat import.wat \
-            reactor.wat reactor-no-memory.wat reactor-invalid/*.wat; do
+            pool.wat reactor.wat reactor-no-memory.wat reactor-invalid/*.wat; do
   wat2wasm "$file" -o "${file%.wat}.wasm"
 done
 #+end_src

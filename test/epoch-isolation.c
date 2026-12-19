@@ -32,11 +32,11 @@ static wasm_trap_t* GateCall(void* data, wasmtime_caller_t* caller,
   (void)results;
   (void)nresults;
   TestGate* gate = data;
-  LockWorker(&executor);
+  LockWorker(&executor.worker);
   gate->entered = true;
-  WakeWorker(&executor);
-  while (!gate->released) WaitWorker(&executor);
-  UnlockWorker(&executor);
+  WakeWorker(&executor.worker);
+  while (!gate->released) WaitForWake(&executor.worker, &executor.worker);
+  UnlockWorker(&executor.worker);
   return NULL;
 }
 
@@ -104,32 +104,32 @@ static void CheckJobCancellation(Core* healthy, const wasmtime_func_t* answer,
   atomic_fetch_add(&shared->references, 2);
   live_cores += 2;
   assert(GetFunction(&core, "run", 3, &running.function));
-  assert(StartWorker(&executor, ExecuteJobs, NULL));
-  LockWorker(&executor);
-  EnqueueJob(&running, 0);
-  EnqueueJob(&queued, 1);
-  EnqueueJob(abandoned, 2);
+  assert(StartWorker(&executor.worker, ExecuteJobs, &executor));
+  LockWorker(&executor.worker);
+  EnqueueJob(&executor, &running, 0);
+  EnqueueJob(&executor, &queued, 1);
+  EnqueueJob(&executor, abandoned, 2);
   assert(RequestCancel(&queued));
-  while (!gate.entered) WaitWorker(&executor);
+  while (!gate.entered) WaitForWake(&executor.worker, &executor.worker);
   assert(StoreUnavailable(sibling.owner) && running.state == JOB_RUNNING);
   assert(StoreUnavailable(healthy->owner) && queued.state == JOB_QUEUED);
   assert(abandoned->state == JOB_QUEUED);
-  UnlockWorker(&executor);
+  UnlockWorker(&executor.worker);
 
   FinalizeJob(abandoned);
   CloseCore(&sibling);
   assert(!atomic_load(&shared->cancelled));
   if (unload_origin) CloseCore(&core);
-  LockWorker(&executor);
+  LockWorker(&executor.worker);
   if (!unload_origin) assert(RequestCancel(&running));
   assert(atomic_load(&shared->cancelled));
   assert(!RequestCancel(&running));
   assert(WatchdogWoke(shared));
   gate.released = true;
-  WakeWorker(&executor);
-  UnlockWorker(&executor);
+  WakeWorker(&executor.worker);
+  UnlockWorker(&executor.worker);
 
-  StopWorker(&executor);
+  StopWorker(&executor.worker);
   assert(running.state == JOB_CANCELLED && queued.state == JOB_CANCELLED);
   assert(strstr(running.problem.text, "WebAssembly job cancelled"));
   assert(StoreUnavailable(shared));

@@ -4,9 +4,10 @@ The [Lisp interface](../../wasm-runtime.el) loads the
 [dynamic module](../../src/wasm-runtime-native.c) from `native/` in
 packages or beside the Lisp file in source checkouts. The module links
 Wasmtime statically and runs inside the Emacs process. Synchronous
-calls use the Emacs thread, and background jobs use a native worker. Emacs
-user pointers identify core instances, function references and jobs. Unlinked instances get their own store and watchdog. A
-lazily created Wasmtime engine serves all loads in the Emacs process.
+calls use the Emacs thread, and background jobs use native workers. Emacs
+user pointers identify core instances, function references, jobs and
+pools. Unlinked instances get their own store and watchdog. A lazily
+created Wasmtime engine serves all loads in the Emacs process.
 
 ## Loading and upgrading the native module
 
@@ -209,3 +210,48 @@ submit a scalar call. The 95th percentile from requesting cancellation
 to reading the terminal result was 16 µs with immediate polling. If
 you poll every 10 ms, the next poll can add about 10 ms or longer when
 Emacs is busy.
+
+
+## Running independent jobs in a reactor pool
+
+Build the [Go reactor fixture](../../test/go-reactor/main.go) and
+start with the example in the [README](../../README.org). Create a
+pool of two workers and submit `count_x` on worker 0 with `axxa` and
+on worker 1 with `xxx`. The two job handles eventually report
+`(ok 2)` and `(ok 3)` respectively.
+
+Creation reads the local file and obtains one compiled module through
+the shared cache. The Emacs thread initializes a fresh restricted
+WASI store for each worker before returning a pool handle. Each store
+has the configured memory limit, independent linear memory and its
+own epoch watchdog. At most eight pool stores are live at once, with
+up to 64 MiB of configured linear memory per store. The cap excludes
+compiled code, worker stacks and allocator overhead. The default job
+worker remains available and supplies the shared queue mutex through
+global shutdown.
+
+Submission validates the export and copies arguments on the Emacs
+thread. The shared mutex protects admission and publication of each
+job. The two workers run guest instructions concurrently after
+releasing that mutex. Each returns its result through the existing
+polling API. Callers choose a worker index explicitly and may keep
+input in that worker's guest memory for later calls. The default job
+worker and all pools share a limit of 16 unacknowledged jobs. A job accepts
+up to 1 MiB of decoded input and the native UTF-8 transfer allocation
+can hold up to 2 MiB plus one terminating byte.
+
+| Condition | What the caller sees |
+|---|---|
+| A worker is executing or has a job waiting | Submission and reset on that index fail. Poll the outstanding job or choose an idle worker for independent work. |
+| A job completes or traps normally | Poll returns its terminal result. The worker retains its state and can accept another job. |
+| Cancellation or timeout interrupts a running job | The affected worker rejects later calls. Other workers continue. Reset the affected index after acknowledgement to initialize fresh state from the retained compiled module. |
+| Initialization fails during create or reset | Creation releases all partially created workers and stores. A failed reset leaves that index unavailable until reset succeeds again. |
+| Pool close or collection | Cancellation requests go to every pending pool job before joining workers and releasing their stores and compiled module reference. Retained jobs remain pollable. |
+| Global shutdown | Pending jobs are cancelled and all pools close before the shared queue mutex is released. Retained results stay pollable. |
+
+The [pool comparison](../perf/pool.org) checked the result of every
+32 KiB arithmetic call. For 384 requests with resident input, going
+from one to four workers reduced elapsed time from 237.949 to
+59.521 ms. Copying the input for every request took 280.636 and
+95.925 ms respectively. The [pool tests](../../test/test-wasm-runtime.el)
+exercise cancellation, reset and closing a pool with retained handles.

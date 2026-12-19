@@ -114,23 +114,23 @@ in Emacs took 16 µs at the 95th percentile against a 50 ms target with
 immediate polling. The [[file:../perf/jobs.org][performance report]] also measures terminal input
 delay during execution and result delivery.
 
+* 8. Run independent stores in a bounded worker pool
+
+The pool API assigns each worker an explicit index so callers can
+retain guest state across jobs. Each worker initializes from the same
+compiled reactor. Pool reset replaces an idle worker's store using
+the retained module and original memory cap. Pool jobs share the
+existing polling, cancellation and admission limits.
+
+Each worker runs one export at a time in its own store. Closing the
+pool requests cancellation, joins the workers and releases the stores.
+The [[file:../roadmap.org::*8. Run independent stores in a bounded worker pool][milestone checks]] cover cancellation isolation, startup failures,
+worker reset and resource cleanup. Four workers achieved 3.998× the
+throughput of one on 384 resident 32 KiB requests, exceeding the 3×
+target. The [[file:../perf/pool.org][performance report]] includes startup, input distribution,
+copied results and peak memory.
+
 * Proposed followups
-
-** 8. Run independent stores in a bounded worker pool
-
-Give each worker an isolated store and reactor instance initialized
-from shared compiled code. An instance executes one export at a time.
-Each instance retains its own guest state. Require the caller to choose
-independent work for the pool. Cap workers and queued input, account
-for per-store memory and define fresh initialization after a failed
-worker. Shut down the pool by resolving queued and active jobs, then
-joining workers and releasing their stores.
-
-Target at least 3× throughput on four workers over one for the same
-384 resident 32 KiB arithmetic calls, checking every checksum. Report
-startup and cold data distribution separately, plus end-to-end timings
-with copied inputs and outputs. Measure peak memory and confirm that
-per-store cancellation leaves other workers running.
 
 ** 9. Return ordered map results
 

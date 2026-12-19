@@ -1,0 +1,162 @@
+#+title: Go reactor pool throughput and memory
+#+date: 2026-12-19
+
+* When to use four workers
+
+Four workers completed 384 independent arithmetic requests in
+59.521 ms with the input already in guest memory. One worker took
+237.949 ms. The resulting 3.998× throughput exceeded the 3× target.
+Every request returned the expected checksum of 606021241.
+
+Copying the full input on every call reduced the gain to 2.926×.
+Use a worker index to reuse a resident buffer when several operations
+need the same data. The [[file:../../README.org::*Run independent Go jobs on multiple cores][Go example]] shows how to submit independent
+requests and receive their results.
+
+The first pool creation took about 306 ms with four workers, including
+compilation. Recreating the pool from the cache took about 1.3 ms.
+The table reports median elapsed milliseconds except for peak RSS.
+Change is relative to one worker. [[file:pool/samples.csv][Pool samples]]
+
+| Workload | Samples per width | One worker | Four workers | Change |
+|----------+-------------------+------------+--------------+--------|
+| Cold pool creation | 6 | 303.2305 | 305.7380 | +0.83% |
+| First input and result per worker | 6 | 0.4460 | 0.6855 | +53.70% |
+| 384 copied calls | 24 | 280.6360 | 95.9245 | -65.82% |
+| 384 resident calls | 24 | 237.9490 | 59.5210 | -74.99% |
+| Reset worker zero | 6 | 0.5205 | 0.5880 | +12.97% |
+| Close pool | 6 | 0.0585 | 0.2115 | +261.54% |
+| Cached pool creation | 6 | 0.6020 | 1.2930 | +114.78% |
+| Peak RSS (MiB) | 6 | 235.5625 | 236.0078 | +0.19% |
+
+* Reproduce the pool comparison
+
+Use an Apple M3 Pro with macOS 27.0.1 arm64, Emacs 31.2, Apple
+Clang 21.0.0, Wasmtime 51.0.0 and Go 1.27.2. The [[file:pool/kernel.go][arithmetic kernel]]
+and [[file:pool/reactor.go][reactor exports]] implement the same four rounds per byte as the
+[[file:reactor.org][original Go comparison]]. The pool fixture uses =-trimpath= so that
+the source directory does not affect the binary. Its SHA-256 is
+=c5101a81bbdc7759c724dbcd1367cd1f233f3c44cb8569cee44de362105ce8a9=.
+
+Run from the root of the checkout. The macOS =time= command reports
+peak resident memory in bytes for the whole Emacs process, including
+compilation, guest memory, workers and the runtime.
+
+#+begin_src sh
+make native CFLAGS=-O3
+guest=$(mktemp -d)
+(cd docs/perf/pool && GOOS=wasip1 GOARCH=wasm go build -trimpath \
+    -buildmode=c-shared -ldflags='-s -w' -o "$guest/go.wasm" kernel.go reactor.go)
+for pair in 0 1 2 3 4 5; do
+  widths="1 4"
+  if [ $((pair % 2)) -eq 1 ]; then widths="4 1"; fi
+  for width in $widths; do
+    /usr/bin/time -l emacs -Q --batch -L . -l docs/perf/pool/pool.el \
+        "$width" "$guest/go.wasm"
+  done
+done
+#+end_src
+
+The [[file:pool/pool.el][driver]] loads the native module before timing pool creation.
+The first distribution submits one copied request to each worker and
+waits for all checksums. Four workers receive four copies of the input.
+Each later timed batch completes 384 requests in total. The driver
+polls the workers in turn and gives the next request to the first
+available worker. Each worker handles at most one call at a time.
+The resident case sends the length and round count. The copied case
+sends the entire 32 KiB string and round count with every call. Both
+include submission, polling and checking the returned scalar.
+
+Each process alternates which workload runs first across five trials,
+collecting garbage before each batch. Discard trial zero for both
+workloads. After the batches, reset worker zero and verify that its
+resident input is empty. Time pool closure and recreation with the
+compiled module still cached. Report medians across six fresh processes
+per width for lifecycle costs and 24 batches per width for throughput.
+
+* Lifetime and memory
+
+In a separate Emacs process, load and unload the Go reactor before
+taking the baseline. Create eight workers and run one =run("abxc", 0)=
+request on each. Check all eight counts, close the pool and call
+=wasm-shutdown=. Repeat ten times. Sample the live core count,
+=ps -M= thread count and =ps -o rss= after garbage collection at
+each step. [[file:pool/threads.csv][Lifecycle samples]]
+
+Each cycle began with 16 process threads and zero live cores. Eight
+workers and eight watchdogs plus the default executor raised the
+thread count to 33. Closing the pool returned the live core count
+to zero and left 17 threads. The default executor owns the shared
+queue mutex and remains available until global shutdown. Shutdown
+returned the count to 16 in all ten cycles.
+
+The default 256 pages allow 16 MiB of linear memory per store. The
+maximum 1,024 pages allow 64 MiB per store, or 512 MiB across eight
+pool workers. These are guest limits. Process memory also includes
+the compiler, stacks, code cache and Emacs itself.
+
+* Regression checks against M7
+
+Compare =837863f408f9a129b9bce8ba267a7159bcb2452e= with the M8 source
+manifest =eb7993e994ee8d400f1ddc998b3180632a474ae340731784282767af4fea3f2d=.
+Build both at =-O3= against the same SDK and load the Lisp source.
+Alternate checkout order for each pair of fresh Emacs processes.
+Use the [[file:cache.org][cache workloads]] and original Go binary for 20 pairs and
+the [[file:jobs.org][default worker workloads]] for 12 pairs. These checks use the
+same guest and inputs on both revisions. Only the pool comparison
+uses the reproducible =-trimpath= build. Pool creation is opt-in.
+
+The first eight rows measure the established synchronous 5% budget.
+Counts are per build. Exclude iteration zero except for the first
+Go result. Synchronous call samples are batch means. Default worker
+samples time individual calls, including the first terminal poll for
+the total. [[file:pool/sync.csv][Synchronous samples]] · [[file:pool/async.csv][Default worker frequencies]]
+
+The frequency table records the number of occurrences of each
+measured duration per pair, build and workload after warmup. Weight
+each duration by its count when calculating the median.
+
+| Workload | Samples | M7 µs | M8 µs | Change |
+|----------+---------+-------+-------+--------|
+| Binary load, call and unload | 120 | 53.110 | 52.404 | -1.33% |
+| Scalar addition | 120 | 2.045 | 2.009 | -1.74% |
+| Count a byte in 256 bytes | 120 | 9.803 | 9.537 | -2.71% |
+| Two integer results | 216 | 2.088 | 2.072 | -0.79% |
+| Floating-point bits | 216 | 2.214 | 2.210 | -0.20% |
+| External references | 216 | 2.337 | 2.346 | +0.39% |
+| Linked-memory lifecycle | 216 | 125.602 | 125.285 | -0.25% |
+| WAT load, call and unload | 120 | 108.791 | 107.201 | -1.46% |
+| First four-byte Go result with setup | 20 | 303185.000 | 297072.000 | -2.02% |
+| Go count over 64 bytes | 140 | 3.554 | 3.600 | +1.29% |
+| Go arithmetic over 32 KiB | 140 | 495.142 | 494.100 | -0.21% |
+| Go cold load after native setup | 20 | 300438.000 | 305096.000 | +1.55% |
+| Cached Go reload | 60 | 713.500 | 727.000 | +1.89% |
+| Load 33 distinct modules | 20 | 29960.000 | 30816.500 | +2.86% |
+| Go reload after eviction | 20 | 287254.500 | 285395.000 | -0.65% |
+| Linked memory, 200 repetitions | 96 | 116.088 | 116.713 | +0.54% |
+| Scalar submission | 3600 | 3.000 | 3.000 | +0.00% |
+| Scalar through result | 3600 | 10.000 | 10.000 | +0.00% |
+| Go 64-byte submission | 1800 | 4.000 | 4.000 | +0.00% |
+| Go 64-byte count through result | 1800 | 13.000 | 13.000 | +0.00% |
+| Go 32 KiB submission | 1200 | 26.000 | 26.000 | +0.00% |
+| Go 32 KiB arithmetic through result | 1200 | 391.500 | 391.000 | -0.13% |
+| Resident Go submission | 1200 | 3.000 | 3.000 | +0.00% |
+| Resident Go arithmetic through result | 1200 | 365.000 | 363.000 | -0.55% |
+| Cancellation through acknowledgement | 1200 | 11.000 | 11.000 | +0.00% |
+
+The initial eight pairs put linked memory 5.66% above baseline.
+After 12 additional pairs the increase was 5.42%. An independent
+16-pair repeat of =docs/perf/extended.el= measured a 2.29% decrease.
+Pooling all 36 pairs gave a 0.25% decrease. The same extra pairs
+also contribute to the two-result, floating-point and reference rows.
+
+A separate check retained the same two outer stores, omitted the three
+unrelated timed cases and increased linked-memory repetitions from 30
+to 200. Its 16 pairs measured a 0.54% increase. All eight established
+synchronous workloads stayed within budget across the pooled samples.
+The largest increase was 0.39% for external references.
+
+The first four pairs of 64-byte default worker requests showed an
+increase from 8 to 12 µs through the result. Across 12 pairs both
+medians were 13 µs. Submission took 4 µs in both builds. These tests
+exclude GUI latency, physical keyboard input and Windows execution.

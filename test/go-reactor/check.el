@@ -3,7 +3,16 @@
 (require 'ert)
 (require 'wasm-runtime)
 
-(let ((core (wasm-load-reactor (pop command-line-args-left))))
+(defun wasm-test-await (job)
+  (let ((until (time-add (current-time) 5))
+        result)
+    (while (and (not (setq result (wasm-poll job)))
+                (time-less-p (current-time) until))
+      (sleep-for 0.001))
+    result))
+
+(let* ((file (pop command-line-args-left))
+       (core (wasm-load-reactor file)))
   (unwind-protect
       (progn
         (should (= 1 (wasm-call core "initialized")))
@@ -11,12 +20,16 @@
         (should-error (wasm-call core "count_x" (make-string 65 ?x))
                       :type 'wasm-runtime-error)
         (should (= 2 (wasm-call core "count_x" (unibyte-string ?a ?x 0 ?x ?a))))
-        (let ((job (wasm-submit core "count_x" (unibyte-string ?x 0 ?x)))
-              (until (time-add (current-time) 5))
-              result)
-          (while (and (not (setq result (wasm-poll job)))
-                      (time-less-p (current-time) until))
-            (sleep-for 0.001))
-          (should (equal '(ok 2) result)))
+        (should (equal '(ok 2)
+                       (wasm-test-await
+                        (wasm-submit core "count_x" (unibyte-string ?x 0 ?x)))))
         (should (= 1 (wasm-call core "initialized"))))
-    (wasm-unload core)))
+    (wasm-unload core))
+  (let ((pool (wasm-pool-create file 4)))
+    (unwind-protect
+        (let ((jobs (cl-loop for i below 4
+                             collect (wasm-pool-submit pool i "count_x"
+                                                       (make-string i ?x)))))
+          (should (equal '((ok 0) (ok 1) (ok 2) (ok 3))
+                         (mapcar #'wasm-test-await jobs))))
+      (wasm-pool-close pool))))

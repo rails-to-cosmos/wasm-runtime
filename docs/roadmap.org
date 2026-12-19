@@ -103,4 +103,23 @@ x86-64 passed a MinGW syntax check. Runtime testing remains open.
 The [[file:perf/jobs.org][job and input measurements]] met both latency targets. Synchronous
 workloads stayed within the 5% budget.
 
-Milestones 8–11 are proposed in the [[file:proposals/go-wasm.org::*Proposed followups][Go WebAssembly proposal]].
+* DONE 8. Run independent stores in a bounded worker pool
+
+- [X] Initialize isolated workers from shared compiled code.
+- [X] Bound worker count and queued input, and support reset and shutdown.
+- [X] Verify cancellation isolation and cleanup on macOS and Linux.
+- [X] Measure startup, peak memory, copied transfers and resident throughput.
+- [X] Recheck the synchronous performance budget and review the candidate.
+
+On macOS and Linux arm64, 86 ERT cases, native checks, clean
+installation and Go integration passed. macOS also passed five
+downstream CSV cases, 43 independent stress tests and eight injected
+startup failures. The permanent suite detected all 16 targeted
+mutations. Windows x86-64 passed a MinGW syntax check. Runtime
+validation on Windows remains part of milestone 11.
+
+The [[file:perf/pool.org][pool measurements]] show 3.998× throughput on four workers
+with resident input and 2.926× when copying input on each call.
+The pooled synchronous measurements met the 5% regression budget.
+
+Milestones 9–11 are proposed in the [[file:proposals/go-wasm.org::*Proposed followups][Go WebAssembly proposal]].

@@ -90,6 +90,16 @@
           (unwind-protect
               (should (= 1 (wasm-call core "initialized")))
             (wasm-unload core)))
+        (let ((pool (wasm-pool-create "test/pool.wasm" 1)))
+          (unwind-protect
+              (let ((job (wasm-pool-submit pool 0 "get"))
+                    (until (time-add (current-time) 5))
+                    result)
+                (while (and (not (setq result (wasm-poll job)))
+                            (time-less-p (current-time) until))
+                  (sleep-for 0.001))
+                (should (equal '(ok 1) result)))
+            (wasm-pool-close pool)))
         ;; An upgraded wrapper must never silently call the already loaded module.
         (let ((wasm--expected-module-abi (1+ wasm--expected-module-abi)))
           (wasm-test--diagnostic "restart"))

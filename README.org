@@ -78,10 +78,10 @@ load. Edit the text and evaluate the form again to use the new code.
 No helper runs and no =.wasm= file is written. Existing instances keep
 their loaded code. Binary modules load directly regardless of filename.
 
-On the test Mac, loading, calling and unloading this counter took a
-[[file:docs/perf/wat-load.org][median of 750.16 µs from text and 708.47 µs from binary]]. Text added
-41.69 µs (5.88%). To pay that cost once, keep repeated calls inside
-the same =wasm-let= form.
+Before the compiled cache was added, loading, calling and unloading
+this counter took a median 750.16 µs from text and 708.47 µs from
+binary on the test Mac. See the [[file:docs/perf/wat-load.org][original comparison]] and the
+[[file:docs/perf/cache.org][later cache measurements]] for their workloads and results.
 
 Use =wasm-let= for independent instances. Loading the same file twice
 gives each instance its own globals and memory.
@@ -130,8 +130,9 @@ to build and verify this Go example from a source checkout.
 
 * Run a Go export in the background
 
-Build =/tmp/go-reactor.wasm= as above. This example polls
-with a bounded wait. An interactive package can poll from an Emacs timer.
+Build =/tmp/go-reactor.wasm= as above. This example returns =nil= if
+the wait expires before it observes a result. An interactive package
+can poll from an Emacs timer.
 
 #+begin_src emacs-lisp
 (let ((core (wasm-load-reactor "/tmp/go-reactor.wasm")))
@@ -156,11 +157,59 @@ at most 1 MiB. It returns void or one numeric value.
 
 Keep the core handle until the job finishes. If =(wasm-cancel job)=
 returns =t=, poll for =(cancelled)=. If it returns =nil=, poll for the
-outcome of the earlier cancellation or completed call. Invocations interrupted during execution can leave
-partial guest state. Unload the affected cores and load fresh ones.
+outcome of the earlier cancellation or completed call. An interruption
+can leave partial guest state. Unload the affected cores and load
+fresh ones.
 The timeout includes time spent in the queue. =wasm-shutdown= cancels
 outstanding jobs and waits for the worker. Emacs also shuts the worker
 down when it exits. See the [[file:docs/system-design/2026-12-16-wasm-runtime-system-design.md][background call walkthrough]].
+
+* Run independent Go jobs on multiple cores
+
+This example requires wasm-runtime 0.10.0 or later. If the default
+branch or ELPA archive still carries an older version, build from a
+checkout containing the pool API, such as =feature/reactor-pool=
+while development is on that branch. Run =make native= to use that
+checkout or =make dist= to build an installable tarball.
+
+Build =/tmp/go-reactor.wasm= as above. Submit one independent byte
+count to each worker. The worker index starts at zero. A job's result
+in the list is =nil= if the wait expires first.
+
+#+begin_src emacs-lisp
+(let ((pool (wasm-pool-create "/tmp/go-reactor.wasm" 2)))
+  (unwind-protect
+      (let ((jobs (list (wasm-pool-submit pool 0 "count_x" "axxa")
+                        (wasm-pool-submit pool 1 "count_x" "xxx")))
+            (until (time-add (current-time) 5)))
+        (mapcar
+         (lambda (job)
+           (let (result)
+             (while (and (not (setq result (wasm-poll job)))
+                         (time-less-p (current-time) until))
+               (sleep-for 0.01))
+             result))
+         jobs))
+    (wasm-pool-close pool)))
+;; => ((ok 2) (ok 3))
+#+end_src
+
+Keep the pool handle until its jobs finish. Each worker maintains its
+own guest state. Pool creation and =wasm-pool-reset= run reactor
+initialization synchronously. A worker rejects new jobs while it
+has an outstanding execution. Poll and cancel pool jobs using the same API
+as jobs from =wasm-submit=. The process can run up to eight pool
+workers alongside the default worker. The default worker accepts
+jobs in submission order, and pool jobs go to their specified
+workers. Both paths share 16 job slots and a 1 MiB decoded input
+limit per job.
+
+Use =(wasm-pool-reset pool index)= to replace an idle worker's state,
+including after an interrupted call. The replacement uses the
+compiled reactor and memory limit retained at pool creation.
+=wasm-pool-close= cancels unfinished pool jobs and joins its workers.
+Call =wasm-shutdown= to close every pool and stop the default worker.
+See the [[file:docs/system-design/2026-12-16-wasm-runtime-system-design.md][pool walkthrough]].
 
 * Count a byte
 
