@@ -2,14 +2,8 @@
 
 (require 'ert)
 (require 'wasm-runtime)
-
-(defun wasm-test-await (job &optional poll)
-  (let ((until (time-add (current-time) 5))
-        result)
-    (while (and (not (setq result (funcall (or poll #'wasm-poll) job)))
-                (time-less-p (current-time) until))
-      (sleep-for 0.001))
-    result))
+(require 'wasm-test-poll
+         (expand-file-name "../poll" (file-name-directory load-file-name)))
 
 (let* ((file (pop command-line-args-left))
        (core (wasm-load-reactor file)))
@@ -21,7 +15,7 @@
                       :type 'wasm-runtime-error)
         (should (= 2 (wasm-call core "count_x" (unibyte-string ?a ?x 0 ?x ?a))))
         (should (equal '(ok 2)
-                       (wasm-test-await
+                       (wasm-test--await-job
                         (wasm-submit core "count_x" (unibyte-string ?x 0 ?x)))))
         (should (= 1 (wasm-call core "initialized"))))
     (wasm-unload core))
@@ -31,13 +25,14 @@
                              collect (wasm-pool-submit pool i "count_x"
                                                        (make-string i ?x)))))
           (should (equal '((ok 0) (ok 1) (ok 2) (ok 3))
-                         (mapcar #'wasm-test-await jobs))))
+                         (mapcar #'wasm-test--await-job jobs))))
       (wasm-pool-close pool)))
   (let ((map (wasm-pool-map file 2 "count_x"
                            [("x") ("") ("axxx") ("x") ("a") ("xxx") ("xx")])))
     (unwind-protect
         (progn
-          (should (equal (cl-loop repeat 7 collect (wasm-test-await map #'wasm-map-poll))
+          (should (equal (cl-loop repeat 7
+                                  collect (wasm-test--await-job map #'wasm-map-poll))
                          '((ok 1) (ok 0) (ok 3) (ok 1) (ok 0) (ok 3) (ok 2))))
           (should (eq (wasm-map-poll map) :done)))
       (wasm-map-cancel map))))

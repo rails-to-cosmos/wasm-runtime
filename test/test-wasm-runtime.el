@@ -5,6 +5,7 @@
                            (file-name-directory
                             (or (bound-and-true-p byte-compile-current-file)
                                 load-file-name buffer-file-name))))
+(require 'wasm-test-poll (wasm-test--path "poll"))
 
 (defconst wasm-test--file (wasm-test--path "core.wasm"))
 
@@ -390,16 +391,6 @@
     (should-error (wasm-call core "vector") :type 'wasm-runtime-error
                   :exclude-subtypes t)))
 
-
-(defun wasm-test--await-job (job &optional poll)
-  (let ((until (time-add (current-time) 5))
-        result)
-    (while (and (not (setq result (funcall (or poll #'wasm-poll) job)))
-                (time-less-p (current-time) until))
-      (sleep-for 0.001))
-    (should result)
-    result))
-
 (ert-deftest wasm-test-job-result-and-reuse ()
   (wasm-let ((core wasm-test--file))
     (let ((job (wasm-submit core "add" 42)))
@@ -713,13 +704,28 @@
     (wasm-pool-close (wasm-pool-create file 8))))
 
 (ert-deftest wasm-test-map-returns-successes-before-refill-error ()
-  (let ((map (wasm-pool-map (wasm-test--path "pool.wasm") 2
-                           "get" [nil nil malformed nil])))
+  (let ((submit (symbol-function 'wasm-pool-submit))
+        (submitted 0))
+    (cl-letf (((symbol-function 'wasm-pool-submit)
+               (lambda (&rest args)
+                 (cl-incf submitted)
+                 (apply submit args))))
+      (let ((map (wasm-pool-map (wasm-test--path "pool.wasm") 2
+                               "get" [nil nil malformed nil])))
+        (unwind-protect
+            (progn
+              (should (equal (wasm-test--await-job map #'wasm-map-poll) '(ok 1)))
+              (should (equal (wasm-test--await-job map #'wasm-map-poll) '(ok 1)))
+              (should (= submitted 2))
+              (should-error (wasm-map-poll map) :type 'wasm-runtime-error)
+              (should (eq (wasm-map-poll map) :done)))
+          (wasm-map-cancel map))))))
+
+(ert-deftest wasm-test-map-stops-after-guest-error ()
+  (let ((map (wasm-pool-map (wasm-test--path "reactor.wasm") 2 "exit" [nil nil nil])))
     (unwind-protect
         (progn
-          (should (equal (wasm-test--await-job map #'wasm-map-poll) '(ok 1)))
-          (should (equal (wasm-test--await-job map #'wasm-map-poll) '(ok 1)))
-          (should-error (wasm-map-poll map) :type 'wasm-runtime-error)
+          (should (eq (car (wasm-test--await-job map #'wasm-map-poll)) 'error))
           (should (eq (wasm-map-poll map) :done)))
       (wasm-map-cancel map))))
 

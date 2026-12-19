@@ -2,6 +2,8 @@
 
 * Unreleased
 
+* 0.11.0.0.20261219.0
+
 ** Added
 
 - Run independent reactor calls with =wasm-pool-map=. Read results in

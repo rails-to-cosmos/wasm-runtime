@@ -2,6 +2,8 @@
 
 (require 'ert)
 (require 'package)
+(require 'wasm-test-poll
+         (expand-file-name "poll" (file-name-directory load-file-name)))
 (setq package-archives nil)
 (package-initialize)
 
@@ -92,23 +94,15 @@
             (wasm-unload core)))
         (let ((pool (wasm-pool-create "test/pool.wasm" 1)))
           (unwind-protect
-              (let ((job (wasm-pool-submit pool 0 "get"))
-                    (until (time-add (current-time) 5))
-                    result)
-                (while (and (not (setq result (wasm-poll job)))
-                            (time-less-p (current-time) until))
-                  (sleep-for 0.001))
-                (should (equal '(ok 1) result)))
+              (should (equal '(ok 1)
+                             (wasm-test--await-job (wasm-pool-submit pool 0 "get"))))
             (wasm-pool-close pool)))
         (let ((map (wasm-pool-map "test/pool.wasm" 2 "get" [nil nil nil]))
               (until (time-add (current-time) 5)))
           (unwind-protect
               (dotimes (index 4)
-                (let (result)
-                  (while (and (not (setq result (wasm-map-poll map)))
-                              (time-less-p (current-time) until))
-                    (sleep-for 0.001))
-                  (should (equal (if (= index 3) :done '(ok 1)) result))))
+                (should (equal (if (= index 3) :done '(ok 1))
+                               (wasm-test--await-job map #'wasm-map-poll until))))
             (wasm-map-cancel map)))
         ;; An upgraded wrapper must never silently call the already loaded module.
         (let ((wasm--expected-module-abi (1+ wasm--expected-module-abi)))
