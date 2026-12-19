@@ -123,10 +123,44 @@ export once during load. The reactor gets empty arguments and
 environment, monotonic and wall clocks, and bounded randomness.
 File descriptors, networking, blocking polling and process exit
 are unavailable. Use =unwind-protect= to release the returned core.
-Calls run synchronously. The example accepts inputs up to 64 bytes.
+=wasm-call= runs synchronously. The example accepts up to 64 bytes.
 See the [[file:docs/system-design/2026-12-16-wasm-runtime-system-design.md][reactor loading walkthrough]] for
 the supported imports and the failure behavior. Run =make check-go=
 to build and verify this Go example from a source checkout.
+
+* Run a Go export in the background
+
+Build =/tmp/go-reactor.wasm= as above. This example polls
+with a bounded wait. An interactive package can poll from an Emacs timer.
+
+#+begin_src emacs-lisp
+(let ((core (wasm-load-reactor "/tmp/go-reactor.wasm")))
+  (unwind-protect
+      (let ((job (wasm-submit core "count_x" (unibyte-string ?a ?x ?x ?a)))
+            (until (time-add (current-time) 5))
+            result)
+        (while (and (not (setq result (wasm-poll job)))
+                    (time-less-p (current-time) until))
+          (sleep-for 0.01))
+        result)
+    (wasm-unload core)))
+;; => (ok 2)
+#+end_src
+
+A single worker executes jobs in submission order. A busy store,
+including every core linked to its memory, rejects other calls and
+memory imports until the job finishes. The queue holds up to 16 jobs,
+including completed jobs awaiting their first terminal poll. Each job
+accepts up to 16 numeric arguments and an optional leading buffer of
+at most 1 MiB. It returns void or one numeric value.
+
+Keep the core handle until the job finishes. If =(wasm-cancel job)=
+returns =t=, poll for =(cancelled)=. If it returns =nil=, poll for the
+outcome of the earlier cancellation or completed call. Invocations interrupted during execution can leave
+partial guest state. Unload the affected cores and load fresh ones.
+The timeout includes time spent in the queue. =wasm-shutdown= cancels
+outstanding jobs and waits for the worker. Emacs also shuts the worker
+down when it exits. See the [[file:docs/system-design/2026-12-16-wasm-runtime-system-design.md][background call walkthrough]].
 
 * Count a byte
 
@@ -251,7 +285,8 @@ until the runtime interrupts it. Load a fresh instance to try again.
   execution, including start. Each store checks its own deadline when
   a watchdog advances the shared engine's epoch. Text conversion and
   compilation run synchronously and count toward the deadline.
-- Ordinary traps signal =wasm-runtime-error= and retain state changes.
+- Synchronous calls signal =wasm-runtime-error= on ordinary traps and
+  retain state changes.
   Fuel or deadline exhaustion signals =wasm-runtime-timeout= and closes
   the affected core. Linked cores stay usable and retain any writes to
   their shared memory.

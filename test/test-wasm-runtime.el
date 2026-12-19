@@ -390,4 +390,135 @@
     (should-error (wasm-call core "vector") :type 'wasm-runtime-error
                   :exclude-subtypes t)))
 
+
+(defun wasm-test--await-job (job)
+  (let ((until (time-add (current-time) 5))
+        result)
+    (while (and (not (setq result (wasm-poll job)))
+                (time-less-p (current-time) until))
+      (sleep-for 0.001))
+    (should result)
+    result))
+
+(ert-deftest wasm-test-job-result-and-reuse ()
+  (wasm-let ((core wasm-test--file))
+    (let ((job (wasm-submit core "add" 42)))
+      (should (equal '(ok nil) (wasm-test--await-job job)))
+      (should (equal '(ok 42)
+                     (wasm-test--await-job (wasm-submit core "get"))))
+      (should-not (wasm-cancel job))
+      (wasm-unload core)
+      (should (equal '(ok nil) (wasm-poll job))))))
+
+(ert-deftest wasm-test-job-copies-byte-input ()
+  (wasm-let ((core wasm-test--file))
+    (let* ((bytes (unibyte-string ?a ?x 0 ?x ?a))
+           (job (wasm-submit core "count_byte" bytes ?x)))
+      (fillarray bytes ?x)
+      (should (equal '(ok 2) (wasm-test--await-job job))))))
+
+(ert-deftest wasm-test-job-validates-signature-and-limits ()
+  (wasm-let ((core (wasm-test--path "job-limits.wat")))
+    (let ((limit (* 1024 1024)))
+      (should-error (wasm-submit core "pair") :type 'wasm-runtime-error)
+      (should-error (wasm-submit core "length") :type 'wasm-runtime-error)
+      (should-error (apply #'wasm-submit core "last" (make-list 17 0))
+                    :type 'wasm-runtime-error)
+      (should-error (wasm-submit core "length" (make-string (1+ limit) 0))
+                    :type 'wasm-runtime-error)
+      (should (equal (list 'ok limit)
+                     (wasm-test--await-job
+                      (wasm-submit core "length" (make-string limit 0))))))))
+
+(ert-deftest wasm-test-job-timeout-before-execution ()
+  (wasm-let ((core wasm-test--file))
+    (let ((job (let ((wasm-runtime-timeout 1e-10))
+                 (wasm-submit core "add" 42))))
+      (should (eq 'timeout (car (wasm-test--await-job job))))
+      (should (= 0 (wasm-call core "get"))))))
+
+(ert-deftest wasm-test-job-unpolled-queue-capacity ()
+  (let (cores jobs)
+    (unwind-protect
+        (progn
+          (dotimes (_ 17) (push (wasm-load wasm-test--file) cores))
+          (dotimes (i 16)
+            (push (wasm-submit (nth i cores) "get") jobs))
+          (should-error (wasm-submit (nth 16 cores) "get")
+                        :type 'wasm-runtime-error)
+          (should (equal '(ok 0) (wasm-test--await-job (car jobs))))
+          (should (equal '(ok 0)
+                         (wasm-test--await-job
+                          (wasm-submit (nth 16 cores) "get")))))
+      (wasm-shutdown)
+      (mapc #'wasm-unload cores))))
+
+(ert-deftest wasm-test-job-shutdown-and-restart ()
+  (let ((gc-cons-threshold most-positive-fixnum)
+        cores jobs)
+    (unwind-protect
+        (progn
+          (dotimes (_ 17) (push (wasm-load wasm-test--file) cores))
+          (dotimes (i 16)
+            (push (wasm-submit (nth i cores) "get") jobs))
+          (should-not (wasm-shutdown))
+          ;; Submission must succeed even while all sixteen handles remain live.
+          (should (equal '(ok 0)
+                         (wasm-test--await-job
+                          (wasm-submit (nth 16 cores) "get"))))
+          (dolist (job jobs)
+            (should (member (wasm-poll job) '((ok 0) (cancelled))))))
+      (wasm-shutdown)
+      (mapc #'wasm-unload cores))))
+
+(ert-deftest wasm-test-job-cancel-on-linked-store ()
+  (let ((gc-cons-threshold most-positive-fixnum))
+    (garbage-collect)
+    (should
+     (catch 'accepted
+       (dotimes (_ 10)
+         (wasm-let* ((source wasm-test--file)
+                     (child (wasm-test--path "import.wasm")
+                            (list (cons "source" source))))
+           (let ((job (wasm-submit child "spin")))
+             (should-error (wasm-call source "get") :type 'wasm-runtime-error)
+             (let* ((accepted (wasm-cancel job))
+                    (result (wasm-test--await-job job)))
+               (when accepted
+                 (should (equal '(cancelled) result))
+                 (should-not (wasm-cancel job))
+                 (wasm-unload child)
+                 (should (equal result (wasm-poll job)))
+                 (throw 'accepted t))
+               (should (eq 'timeout (car result)))))))))))
+
+(ert-deftest wasm-test-job-trap-releases-buffer ()
+  (wasm-let ((core wasm-test--file))
+    (should (eq 'error
+                (car (wasm-test--await-job (wasm-submit core "byte" "ax" 2)))))
+    (should (= -1 (wasm-call core "size")))
+    (should (equal (list 'ok ?x)
+                   (wasm-test--await-job (wasm-submit core "byte" "ax" 1))))))
+
+(ert-deftest wasm-test-job-finalizer-releases-slot ()
+  (let ((gc-cons-threshold most-positive-fixnum)
+        cores)
+    (unwind-protect
+        (progn
+          (dotimes (_ 17) (push (wasm-load wasm-test--file) cores))
+          (dotimes (i 16) (wasm-submit (nth i cores) "get"))
+          (should-error (wasm-submit (nth 16 cores) "get")
+                        :type 'wasm-runtime-error)
+          (garbage-collect)
+          (let ((until (time-add (current-time) 5))
+                job)
+            (while (and (not (setq job (ignore-errors
+                                         (wasm-submit (nth 16 cores) "get"))))
+                        (time-less-p (current-time) until))
+              (sleep-for 0.001))
+            (should job)
+            (should (equal '(ok 0) (wasm-test--await-job job)))))
+      (wasm-shutdown)
+      (mapc #'wasm-unload cores))))
+
 ;;; test-wasm-runtime.el ends here

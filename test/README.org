@@ -21,6 +21,13 @@ the provider, check syntax error locations and verify memory and time
 limits. Binary files still load with a =.wat= suffix. Text in a =.wasm=
 file must fail binary validation.
 
+The native epoch test also holds a running job at a host callback
+while cancelling a queued job and finalizing an abandoned handle.
+It checks that unloading a sibling preserves the job, unloading the
+origin cancels it, and the watchdog delivers the store's epoch wake.
+ERT verifies job argument and byte limits, queue saturation, stable
+completion, trap cleanup and shutdown with retained handles.
+
 The reactor cases use checked-in binaries to test initialization,
 restricted imports, memory and fuel without a Go installation. Run
 =make check-go= to build and exercise the standard Go reactor fixture

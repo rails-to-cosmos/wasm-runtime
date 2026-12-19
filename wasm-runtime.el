@@ -1,6 +1,6 @@
 ;;; wasm-runtime.el --- Run WebAssembly in Wasmtime -*- lexical-binding: t -*-
 
-;; Version: 0.8.0.0.20261219.0
+;; Version: 0.9.0.0.20261219.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 
@@ -36,6 +36,11 @@ A linked instance inherits its provider's store limit."
 (declare-function wasm--native-call "wasm-runtime-native" (core export timeout bytes &rest args))
 (declare-function wasm--native-unload "wasm-runtime-native" (core))
 
+(declare-function wasm--native-submit "wasm-runtime-native" (core export timeout bytes &rest args))
+(declare-function wasm--native-poll "wasm-runtime-native" (job))
+(declare-function wasm--native-cancel "wasm-runtime-native" (job))
+(declare-function wasm--native-shutdown "wasm-runtime-native" ())
+
 (declare-function wasm--native-abi "wasm-runtime-native" ())
 
 (defconst wasm--runtime-directory
@@ -47,7 +52,7 @@ A linked instance inherits its provider's store limit."
     (if (file-directory-p native) native wasm--runtime-directory))
   "Directory containing the Wasmtime dynamic module.")
 
-(defconst wasm--expected-module-abi 1
+(defconst wasm--expected-module-abi 2
   "Native module ABI required by this Lisp interface.")
 
 (defvar wasm--loaded-native-directory nil
@@ -183,6 +188,23 @@ returned instance."
               '("Native module lacks reactor support. Reinstall the package and restart Emacs.")))
     (wasm--native-load-reactor path (wasm--timeout) wasm-runtime-memory-pages)))
 
+(defmacro wasm--invoke (invoke core export args)
+  "Marshal ARGS for native function INVOKE on CORE and EXPORT."
+  (let ((bytes (make-symbol "bytes"))
+        (encoded (make-symbol "encoded")))
+    `(progn
+       (unless (stringp ,export)
+         (signal 'wasm-runtime-error '("Expected an export name string")))
+       (let* ((,bytes (and (stringp (car ,args)) (pop ,args)))
+              (,encoded
+               (when ,bytes
+                 (when (multibyte-string-p ,bytes)
+                   (signal 'wasm-runtime-error '("Expected a unibyte string")))
+                 ;; Dynamic modules copy Lisp strings through a UTF-8 API.
+                 (decode-coding-string ,bytes 'iso-latin-1-unix))))
+         (wasm--ensure-module)
+         (apply ,invoke ,core ,export (wasm--timeout) ,encoded ,args)))))
+
 (defun wasm-call (core export &rest args)
   "Call EXPORT on CORE with ARGS.
 Pass signed i32 and i64 values as Lisp integers.  A leading unibyte
@@ -191,20 +213,46 @@ Pass f32 and f64 values as unsigned integers holding their IEEE 754 bits.
 Use nil for null references and signed i64 integer tokens for externref.
 A non-null funcref is an opaque handle restricted to its original core.
 Return nil for void, a value for one result, or a list in result order."
-  (unless (stringp export)
-    (signal 'wasm-runtime-error '("Expected an export name string")))
-  (let* ((bytes (and (stringp (car args)) (pop args)))
-         (encoded
-          (when bytes
-            (when (multibyte-string-p bytes)
-              (signal 'wasm-runtime-error '("Expected a unibyte string")))
-            ;; Dynamic modules copy Lisp strings through a UTF-8 API.
-            (decode-coding-string bytes 'iso-latin-1-unix))))
-    (wasm--ensure-module)
-    (apply #'wasm--native-call core export (wasm--timeout) encoded args)))
+  (wasm--invoke #'wasm--native-call core export args))
+
+(defun wasm-submit (core export &rest args)
+  "Queue an asynchronous call of EXPORT on CORE and return a job.
+Use up to 16 numeric ARGS and an optional leading unibyte string of at
+most 1 MiB.  EXPORT can return one numeric value or void.  Numeric
+values use the same representation as in `wasm-call'.
+A single native worker executes jobs in submission order.  Submission
+signals an error when the store is busy or 16 jobs remain outstanding.
+The time limit starts at submission.  Use `wasm-poll' to read the result."
+  (when (and (stringp (car args)) (> (length (car args)) (* 1024 1024)))
+    (signal 'wasm-runtime-error '("Job byte buffer exceeds 1 MiB")))
+  (wasm--invoke #'wasm--native-submit core export args))
+
+(defun wasm-poll (job)
+  "Return JOB's result, or nil while it is queued or running.
+The terminal result is (ok VALUE), (error MESSAGE), (timeout MESSAGE)
+or (cancelled).  Polling a terminal job frees its queue slot and
+continues to return the same result."
+  (wasm--ensure-module)
+  (wasm--native-poll job))
+
+(defun wasm-cancel (job)
+  "Request cancellation of JOB and return t if accepted.
+Poll for acknowledgement.  If cancellation interrupts execution,
+unload the affected cores and load fresh ones before making more calls."
+  (wasm--ensure-module)
+  (wasm--native-cancel job))
+
+(defun wasm-shutdown ()
+  "Cancel outstanding jobs, wait for the worker and free its queue slots.
+Existing job handles keep their terminal results.  A later submission
+starts a new worker."
+  (when (eql wasm--loaded-native-abi wasm--expected-module-abi)
+    (wasm--native-shutdown)))
+
+(add-hook 'kill-emacs-hook #'wasm-shutdown)
 
 (defun wasm-unload (core)
-  "Release CORE.  Repeated calls are safe."
+  "Release CORE and cancel its outstanding job.  Repeated calls are safe."
   (wasm--ensure-module)
   (wasm--native-unload core))
 

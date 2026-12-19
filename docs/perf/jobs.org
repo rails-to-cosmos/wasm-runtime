@@ -1,0 +1,147 @@
+#+title: Background jobs and Emacs input latency
+#+date: 2026-12-19
+
+* Submitting and cancelling a job
+
+The [[file:../../README.org::*Run a Go export in the background][Go example]] uses one worker. This lets Emacs continue reading input
+while WebAssembly runs. The worker executes one job at a time. A
+short synchronous call avoids the cost of handing work to that thread.
+
+Median scalar submission took 3 µs against a 50 µs target. Running
+cancellation took 16 µs at the 95th percentile against a 50 ms target.
+
+The table reports microseconds. The total includes submission, worker
+execution and immediate repeated polling on the Emacs thread. A package
+that polls on a timer also waits for its next timer tick. The baseline
+has no job API. [[file:jobs.csv][Raw samples]]
+
+| Operation | Samples | Median µs | p95 µs | Maximum µs |
+|-----------+---------+-----------+--------+------------|
+| Scalar submission | 300 | 3.000 | 5.000 | 11.000 |
+| Scalar through result | 300 | 11.000 | 17.000 | 37.000 |
+| Go 64-byte submission | 150 | 4.000 | 6.000 | 10.000 |
+| Go 64-byte count through result | 150 | 14.000 | 21.000 | 29.000 |
+| Go 32 KiB submission | 100 | 25.000 | 31.000 | 6315.000 |
+| Go 32 KiB arithmetic through result | 100 | 394.000 | 406.000 | 6689.000 |
+| Resident Go submission | 100 | 3.000 | 5.000 | 6.000 |
+| Resident Go arithmetic through result | 100 | 360.000 | 393.000 | 6725.000 |
+| Cancellation through acknowledgement | 100 | 12.000 | 16.000 | 67.000 |
+
+Use a fresh batch Emacs with the native module on the load path.
+For each workload, discard the first request. Check each result before
+submitting the next job. Start the clock immediately before calling
+=wasm-submit=, record the return time, then poll until the first
+terminal result. Use =wide(42)= from =test/core.wat= for the scalar.
+Run the same Go byte count and arithmetic inputs as the
+[[file:reactor.org][reactor comparison]], checking 64 and 606021241. Repeat the arithmetic
+with =resident(32768, 4)= after filling guest memory.
+
+For each cancellation load a fresh =test/core.wat=, submit =spin=,
+wait for =wasm--native-job-running-p= to observe the armed watchdog
+and wait another 0.2 ms. Start the clock before =wasm-cancel= and stop
+after polling returns =(cancelled)=. Require the cancellation request
+to succeed. Unload the interrupted instance after each sample.
+The test suppresses automatic Lisp garbage collection during this
+short running-state window.
+
+The two 32 KiB workloads had individual total times above 6 ms.
+The samples include those pauses. They do not identify their cause.
+The synchronous rows below measure means over repeated calls, while
+the asynchronous rows time individual requests. Use the paired
+synchronous samples to evaluate regressions.
+
+* Reading input in Emacs
+
+Run =emacs -Q -nw -L .= inside a 120 × 40 pseudoterminal. For each
+trial Emacs signals readiness over a named pipe. A Python parent
+timestamps a write of =x= to the terminal. Emacs timestamps the return
+of =read-event= and checks for character 120. Subtract the timestamps
+from the same system clock. Discard the first of 41 trials per case.
+
+- Idle Emacs proceeds directly to =read-event=.
+- During =spin=, Emacs signals readiness after the watchdog is armed.
+  Cancellation must still succeed after Emacs reads the key.
+- For delivery, submit =wide(42)= on 16 separate cores, wait 2 ms,
+  signal readiness and poll all 16 results before reading the key.
+  Require every result to be =(ok 42)=. The sender and the polls can
+  overlap. The key can arrive partway through the batch.
+
+These samples include terminal scheduling and exclude display refresh,
+physical keyboard delay, GUI events and automatic Lisp garbage
+collection. A terminal session on one Mac cannot establish a latency
+bound for all Emacs configurations.
+
+| When the key arrived | Samples | Median µs | p95 µs | Maximum µs |
+|----------------------+---------+-----------+--------+------------|
+| M6 idle | 40 | 77.000 | 88.000 | 119.000 |
+| M7 idle | 40 | 69.000 | 75.000 | 107.000 |
+| M7 during execution | 40 | 75.000 | 85.000 | 103.000 |
+| M7 while delivering 16 results | 40 | 83.000 | 92.000 | 99.000 |
+
+Relative to idle M7, median input delay increased by 6 µs during
+execution and 14 µs in the delivery test. Each case used one session.
+
+* Synchronous workloads
+
+Compare =c0163482cf1aed746f4aadaf343c2e18c3a1500e= with the M7
+source manifest =fd1f11bf8687f99a12ca9253ff019040d47a9d589c0056ee19dd655fa0d2ff72=. Use the same Apple M3 Pro,
+macOS 27.0.1 arm64, Emacs 31.2, Apple Clang 21.0.0 at =-O3=,
+Wasmtime 51.0.0 and Go 1.27.2 reactor as the
+[[file:cache.org][cache measurements]]. Each checkout uses the Lisp source. Run ten
+pairs of fresh processes, alternating checkout order. The first
+eight rows use the established 5% regression budget. The remaining
+rows track Go calls, cache hits and eviction with the M6 inputs.
+The sample counts apply to each build.
+
+#+begin_src sh
+make native CFLAGS=-O3
+emacs -Q --batch -L . -l docs/perf/bench.el
+emacs -Q --batch -L . -l docs/perf/extended.el
+emacs -Q --batch -L . -l docs/perf/wat-load.el test/core.wat
+#+end_src
+
+| Workload | Samples | M6 µs | M7 µs | Change |
+|----------+---------+-------+-------+--------|
+| Binary load, call and unload | 60 | 53.084 | 53.695 | +1.15% |
+| Scalar addition | 60 | 1.972 | 2.010 | +1.93% |
+| Count a byte in 256 bytes | 60 | 10.085 | 10.069 | -0.16% |
+| Two integer results | 60 | 2.091 | 2.085 | -0.31% |
+| Floating-point bits | 60 | 2.202 | 2.229 | +1.23% |
+| External references | 60 | 2.312 | 2.323 | +0.45% |
+| Linked-memory lifecycle | 60 | 135.815 | 135.450 | -0.27% |
+| WAT load, call and unload | 60 | 104.990 | 105.231 | +0.23% |
+| First four-byte Go result with setup | 10 | 265576.000 | 264158.000 | -0.53% |
+| Go count over 64 bytes | 70 | 3.712 | 3.711 | -0.03% |
+| Go arithmetic over 32 KiB | 70 | 480.884 | 485.834 | +1.03% |
+| Go cold load after native setup | 10 | 262673.500 | 259803.000 | -1.09% |
+| Cached Go reload | 30 | 645.000 | 622.000 | -3.57% |
+| Load 33 distinct modules | 10 | 27047.000 | 26844.500 | -0.75% |
+| Go reload after eviction | 10 | 248709.000 | 249198.500 | +0.20% |
+
+The largest increase was 1.93% for scalar addition. An earlier
+implementation added a Lisp function call to prepare arguments.
+Inlining that code with a private macro brought the scalar result
+back within budget. The asynchronous worker starts on first submission.
+The paired synchronous processes never started it.
+
+* Check the results
+
+The CSV retains warmups. Iteration zero is a measured sample only
+for the first Go result. For each workload and build, compute the
+median and the nearest-rank 95th percentile in microseconds.
+
+#+begin_src sh
+python3 - docs/perf/jobs.csv <<'PY'
+import csv, math, statistics, sys
+from collections import defaultdict
+
+samples = defaultdict(list)
+with open(sys.argv[1]) as source:
+    for row in csv.DictReader(source):
+        if row["iteration"] != "0" or row["workload"] == "first":
+            samples[row["workload"], row["build"]].append(float(row["us"]))
+for key, values in samples.items():
+    p95 = sorted(values)[math.ceil(len(values) * 0.95) - 1]
+    print(*key, len(values), statistics.median(values), p95)
+PY
+#+end_src

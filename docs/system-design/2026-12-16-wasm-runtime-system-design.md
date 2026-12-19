@@ -3,9 +3,9 @@
 The [Lisp interface](../../wasm-runtime.el) loads the
 [dynamic module](../../src/wasm-runtime-native.c) from `native/` in
 packages or beside the Lisp file in source checkouts. The module links
-Wasmtime statically and runs synchronously inside Emacs without a
-helper process. Each Lisp handle holds an Emacs user pointer to an
-instance. Unlinked instances get their own store and watchdog. A
+Wasmtime statically and runs inside the Emacs process. Synchronous
+calls use the Emacs thread, and background jobs use a native worker. Emacs
+user pointers identify core instances, function references and jobs. Unlinked instances get their own store and watchdog. A
 lazily created Wasmtime engine serves all loads in the Emacs process.
 
 ## Loading and upgrading the native module
@@ -152,7 +152,8 @@ Existing synchronous workloads stayed within 5% of the M5 baseline.
    its pointer and length. It calls `og_free` after return or an
    ordinary trap.
 
-Ordinary traps preserve state changes. A deadline or fuel trap closes
+During synchronous calls, ordinary traps preserve state changes.
+A deadline or fuel trap closes
 only the affected instance handle, and prior writes remain visible
 through linked cores. `wasm-let` loads cores in order before binding their
 names. `wasm-let*` binds each handle immediately so later modules can
@@ -165,3 +166,46 @@ available for later loads in the same process.
 
 See the [Lisp API and limits](../../README.org), [pinned suites](../../test/README.org)
 and [performance reports](../perf/index.org).
+
+## Submitting a background call
+
+Build the [Go reactor fixture](../../test/go-reactor/main.go) and load
+it with `(setq example-core (wasm-load-reactor "/tmp/go-reactor.wasm"))`.
+Submit `(wasm-submit example-core "count_x" (unibyte-string ?a ?x ?x ?a))`
+and keep the core and returned job. A later `wasm-poll` returns `(ok 2)`. Polling
+while work remains queued or running returns `nil`.
+
+Submission on the Emacs thread resolves the export and validates its
+signature. It copies numeric values and bytes to native storage, takes
+a reference to the store, and reserves one of 16 job slots. One worker
+takes queued jobs in submission order. For this job it uses the usual
+buffer ABI to allocate guest memory, copy the four bytes, call the
+export and release the allocation. The worker publishes the terminal
+state under a mutex and relinquishes the store. Polling on the Emacs
+thread converts the result to Lisp and frees the queue slot. Repeated
+polls on a retained handle see the same terminal result.
+
+| Condition | What the caller sees |
+|---|---|
+| All slots occupied, including terminal jobs awaiting polling | Submission fails. Poll a completed job and retry. |
+| A job owns the requested store | Calls, submissions and memory linking on that store fail until completion. Other stores remain usable. |
+| Cancellation or expiry before execution | The job reports `(cancelled)` or `(timeout MESSAGE)`. The store keeps its state. |
+| Cancellation or expiry during execution | The watchdog wakes the store through the shared engine epoch. The worker rejects further calls and memory linking on that store, including linked siblings. Unload the affected cores and load fresh ones. |
+| Guest trap without cancellation or expiry | The job reports `(error MESSAGE)`. The store becomes available again. |
+| The originating core is unloaded or collected | The runtime requests cancellation and retains the store until the worker stops using it. A retained job can still be polled. |
+| The last job handle is collected before polling | The runtime requests cancellation and frees the slot after completion. |
+| `wasm-shutdown` or Emacs exit | The runtime cancels outstanding jobs, joins the worker and releases all slots. Retained handles keep their terminal results. New submissions can start another worker. |
+
+The worker receives native data and never calls Emacs. Cancellation and
+completion select one terminal outcome under the same mutex. A cancelled
+store's deadline callback checks its own cancellation flag. The
+watchdog keeps advancing the engine epoch until the worker disarms it,
+so another store's wake and epoch update cannot defer cancellation
+indefinitely. The Go fixture and integration tests exercise real guest
+execution, byte copying, queue capacity and restart after shutdown.
+
+The [job measurements](../perf/jobs.org) recorded a median 3 µs to
+submit a scalar call. The 95th percentile from requesting cancellation
+to reading the terminal result was 16 µs with immediate polling. If
+you poll every 10 ms, the next poll can add about 10 ms or longer when
+Emacs is busy.

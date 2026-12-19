@@ -99,25 +99,22 @@ eviction. A cached Go load through the first scalar result took
 a median 0.685 ms, and synchronous workloads met the 5% budget.
 [[file:../perf/cache.org][Measurements and raw samples]]
 
+* 7. Submit and cancel asynchronous jobs
+
+=wasm-submit= copies a numeric call and optional byte input into a
+bounded queue. A single native worker executes calls in submission
+order. A pending call owns its store, including linked siblings.
+=wasm-poll= observes completion on the Emacs thread, =wasm-cancel=
+requests cancellation, and =wasm-shutdown= stops the worker.
+
+The [[file:../roadmap.org::*7. Submit and cancel asynchronous jobs][milestone checks]] cover saturation, completion, cancellation,
+unload, abandonment and restart. Median scalar submission took 3 µs
+against the 50 µs target. Running cancellation through acknowledgement
+in Emacs took 16 µs at the 95th percentile against a 50 ms target with
+immediate polling. The [[file:../perf/jobs.org][performance report]] also measures terminal input
+delay during execution and result delivery.
+
 * Proposed followups
-
-** 7. Submit and cancel asynchronous jobs
-
-Add bounded submission and a way to observe completion on the Emacs
-thread. At submission the native side takes ownership of copied input
-and retains the resources it needs. A worker owns each active store
-while executing guest code. Workers handle native data and report
-completion through a bounded queue. Create Lisp results and invoke any
-callbacks on the Emacs thread. Define admission under saturation,
-cancellation before and during execution, exactly one terminal result
-and cleanup after abandonment, unload or shutdown. Unload must wait
-to release store resources until their owner finishes with them.
-
-Verify queue saturation and races among completion, cancellation and
-unload. Target median submission under 50 µs for a scalar job and
-running cancellation under 50 ms at the 95th percentile, measured from
-cancellation request through terminal acknowledgement on Emacs. Record
-interactive input delay during execution and completion delivery.
 
 ** 8. Run independent stores in a bounded worker pool
 

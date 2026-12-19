@@ -7,6 +7,7 @@ __declspec(dllexport) int emacs_module_init(struct emacs_runtime*);
 #endif
 #include <emacs-module.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -69,7 +70,6 @@ typedef struct {
   bool timeout;
 } Failure;
 
-/* The worker touches only timer state and the engine's thread-safe epoch. */
 typedef struct {
 #ifdef _WIN32
   CRITICAL_SECTION lock;
@@ -82,6 +82,10 @@ typedef struct {
 #endif
   bool started;
   bool stopping;
+} Worker;
+
+typedef struct {
+  Worker worker;
   bool armed;
   struct timespec wake_at;
 } Watchdog;
@@ -92,8 +96,8 @@ typedef struct ExternToken {
   struct ExternToken* next;
 } ExternToken;
 
-// Cores sharing imports retain one store. Wasmtime owns their instances
-// until the last core releases the store.
+// Cores and active jobs retain a store. Wasmtime owns its instances.
+typedef struct Job Job;
 typedef struct {
   wasmtime_store_t* store;
   wasmtime_context_t* context;
@@ -101,7 +105,12 @@ typedef struct {
   struct timespec deadline;
   ExternToken* externrefs;
   size_t memory_limit;
-  size_t cores;
+  atomic_size_t references;
+  atomic_bool busy;
+  atomic_bool cancelled;
+  // Terminal handoff publishes poisoned before clearing busy.
+  bool poisoned;
+  Job* job;
 } Store;
 
 typedef struct {
@@ -117,6 +126,12 @@ typedef struct {
 } FuncRef;
 
 static intmax_t live_cores;
+
+static void CancelCoreJob(Core* guest);
+
+static bool StoreUnavailable(const Store* owner) {
+  return atomic_load(&owner->busy) || owner->poisoned;
+}
 
 static bool Pending(emacs_env* env) {
   return env->non_local_exit_check(env) != emacs_funcall_exit_return;
@@ -224,55 +239,57 @@ static struct timespec Remaining(struct timespec until) {
 }
 #endif
 
-static void LockWatchdog(Watchdog* timer) {
+static void LockWorker(Worker* worker) {
 #ifdef _WIN32
-  EnterCriticalSection(&timer->lock);
+  EnterCriticalSection(&worker->lock);
 #else
-  pthread_mutex_lock(&timer->lock);
+  pthread_mutex_lock(&worker->lock);
 #endif
 }
 
-static void UnlockWatchdog(Watchdog* timer) {
+static void UnlockWorker(Worker* worker) {
 #ifdef _WIN32
-  LeaveCriticalSection(&timer->lock);
+  LeaveCriticalSection(&worker->lock);
 #else
-  pthread_mutex_unlock(&timer->lock);
+  pthread_mutex_unlock(&worker->lock);
 #endif
 }
 
-static void WakeWatchdog(Watchdog* timer) {
+static void WakeWorker(Worker* worker) {
 #ifdef _WIN32
-  WakeConditionVariable(&timer->wake);
+  WakeConditionVariable(&worker->wake);
 #else
-  pthread_cond_signal(&timer->wake);
+  pthread_cond_signal(&worker->wake);
+#endif
+}
+
+static void WaitWorker(Worker* worker) {
+#ifdef _WIN32
+  SleepConditionVariableCS(&worker->wake, &worker->lock, INFINITE);
+#else
+  pthread_cond_wait(&worker->wake, &worker->lock);
 #endif
 }
 
 static bool WaitUntil(Watchdog* timer) {
 #ifdef _WIN32
-  DWORD wait = INFINITE;
-  if (timer->armed) {
-    struct timespec remaining = Remaining(timer->wake_at);
-    if (remaining.tv_sec < 0) return true;
-    uint64_t millis = (uint64_t)remaining.tv_sec * 1000 +
-                      (uint64_t)(remaining.tv_nsec + 999999) / 1000000;
-    wait = millis >= INFINITE ? INFINITE - 1 : (DWORD)millis;
-  }
-  return !SleepConditionVariableCS(&timer->wake, &timer->lock, wait) &&
+  struct timespec remaining = Remaining(timer->wake_at);
+  if (remaining.tv_sec < 0) return true;
+  uint64_t millis = (uint64_t)remaining.tv_sec * 1000 +
+                    (uint64_t)(remaining.tv_nsec + 999999) / 1000000;
+  DWORD wait = millis >= INFINITE ? INFINITE - 1 : (DWORD)millis;
+  return !SleepConditionVariableCS(&timer->worker.wake, &timer->worker.lock,
+                                   wait) &&
          GetLastError() == ERROR_TIMEOUT;
 #else
-  if (!timer->armed) {
-    pthread_cond_wait(&timer->wake, &timer->lock);
-    return false;
-  }
 #ifdef __APPLE__
   struct timespec remaining = Remaining(timer->wake_at);
   return remaining.tv_sec < 0 ||
-         pthread_cond_timedwait_relative_np(&timer->wake, &timer->lock,
-                                            &remaining) == ETIMEDOUT;
+         pthread_cond_timedwait_relative_np(
+             &timer->worker.wake, &timer->worker.lock, &remaining) == ETIMEDOUT;
 #else
-  return pthread_cond_timedwait(&timer->wake, &timer->lock, &timer->wake_at) ==
-         ETIMEDOUT;
+  return pthread_cond_timedwait(&timer->worker.wake, &timer->worker.lock,
+                                &timer->wake_at) == ETIMEDOUT;
 #endif
 #endif
 }
@@ -283,26 +300,35 @@ static DWORD WINAPI WatchDeadline(void* data) {
 static void* WatchDeadline(void* data) {
 #endif
   Watchdog* timer = data;
-  LockWatchdog(timer);
-  while (!timer->stopping) {
-    if (WaitUntil(timer) && timer->armed && Expired(timer->wake_at)) {
+  LockWorker(&timer->worker);
+  while (!timer->worker.stopping) {
+    if (!timer->armed) {
+      WaitWorker(&timer->worker);
+    } else if (WaitUntil(timer) && timer->armed && Expired(timer->wake_at)) {
       wasmtime_engine_increment_epoch(engine);
       // A store resuming after a foreign wake can reset its relative
       // deadline just after our increment. Keep waking until disarmed.
       timer->wake_at = MakeDeadline(0.001);
     }
   }
-  UnlockWatchdog(timer);
+  UnlockWorker(&timer->worker);
   return 0;
 }
 
-static bool StartWatchdog(Watchdog* timer) {
 #ifdef _WIN32
-  if (!InitializeCriticalSectionEx(&timer->lock, 0, 0)) return false;
-  InitializeConditionVariable(&timer->wake);
-  timer->thread = CreateThread(NULL, 0, WatchDeadline, timer, 0, NULL);
-  if (!timer->thread) {
-    DeleteCriticalSection(&timer->lock);
+typedef DWORD(WINAPI* WorkerEntry)(void*);
+#else
+typedef void* (*WorkerEntry)(void*);
+#endif
+
+static bool StartWorker(Worker* worker, WorkerEntry entry, void* data) {
+  worker->stopping = false;
+#ifdef _WIN32
+  if (!InitializeCriticalSectionEx(&worker->lock, 0, 0)) return false;
+  InitializeConditionVariable(&worker->wake);
+  worker->thread = CreateThread(NULL, 0, entry, data, 0, NULL);
+  if (!worker->thread) {
+    DeleteCriticalSection(&worker->lock);
     return false;
   }
 #else
@@ -314,39 +340,39 @@ static bool StartWatchdog(Watchdog* timer) {
     return false;
   }
 #endif
-  int status = pthread_cond_init(&timer->wake, &attributes);
+  int status = pthread_cond_init(&worker->wake, &attributes);
   pthread_condattr_destroy(&attributes);
   if (status != 0) return false;
-  if (pthread_mutex_init(&timer->lock, NULL) != 0) {
-    pthread_cond_destroy(&timer->wake);
+  if (pthread_mutex_init(&worker->lock, NULL) != 0) {
+    pthread_cond_destroy(&worker->wake);
     return false;
   }
-  if (pthread_create(&timer->thread, NULL, WatchDeadline, timer) != 0) {
-    pthread_mutex_destroy(&timer->lock);
-    pthread_cond_destroy(&timer->wake);
+  if (pthread_create(&worker->thread, NULL, entry, data) != 0) {
+    pthread_mutex_destroy(&worker->lock);
+    pthread_cond_destroy(&worker->wake);
     return false;
   }
 #endif
-  timer->started = true;
+  worker->started = true;
   return true;
 }
 
-static void StopWatchdog(Watchdog* timer) {
-  if (!timer->started) return;
-  LockWatchdog(timer);
-  timer->stopping = true;
-  WakeWatchdog(timer);
-  UnlockWatchdog(timer);
+static void StopWorker(Worker* worker) {
+  if (!worker->started) return;
+  LockWorker(worker);
+  worker->stopping = true;
+  WakeWorker(worker);
+  UnlockWorker(worker);
 #ifdef _WIN32
-  WaitForSingleObject(timer->thread, INFINITE);
-  CloseHandle(timer->thread);
-  DeleteCriticalSection(&timer->lock);
+  WaitForSingleObject(worker->thread, INFINITE);
+  CloseHandle(worker->thread);
+  DeleteCriticalSection(&worker->lock);
 #else
-  pthread_join(timer->thread, NULL);
-  pthread_cond_destroy(&timer->wake);
-  pthread_mutex_destroy(&timer->lock);
+  pthread_join(worker->thread, NULL);
+  pthread_cond_destroy(&worker->wake);
+  pthread_mutex_destroy(&worker->lock);
 #endif
-  timer->started = false;
+  worker->started = false;
 }
 
 static wasmtime_error_t* CheckEpochDeadline(
@@ -354,6 +380,8 @@ static wasmtime_error_t* CheckEpochDeadline(
     wasmtime_update_deadline_kind_t* kind) {
   (void)context;
   Store* owner = data;
+  if (atomic_load(&owner->cancelled))
+    return wasmtime_error_new("WebAssembly job cancelled");
   if (Expired(owner->deadline))
     return wasmtime_error_new("WebAssembly deadline expired");
   *delta = 1;
@@ -372,27 +400,27 @@ static bool BeginExecution(Store* owner, struct timespec until,
   }
   owner->deadline = until;
   Watchdog* timer = &owner->timer;
-  LockWatchdog(timer);
+  LockWorker(&timer->worker);
   wasmtime_context_set_epoch_deadline(owner->context, 1);
-  timer->wake_at = until;
+  timer->wake_at = atomic_load(&owner->cancelled) ? MakeDeadline(0) : until;
   timer->armed = true;
-  WakeWatchdog(timer);
-  UnlockWatchdog(timer);
+  WakeWorker(&timer->worker);
+  UnlockWorker(&timer->worker);
   return true;
 }
 
 static bool EndExecution(Store* owner, bool success, Failure* problem) {
   Watchdog* timer = &owner->timer;
-  LockWatchdog(timer);
+  LockWorker(&timer->worker);
   timer->armed = false;
-  WakeWatchdog(timer);
-  UnlockWatchdog(timer);
+  WakeWorker(&timer->worker);
+  UnlockWorker(&timer->worker);
   return CheckDeadline(owner->deadline, problem) && success;
 }
 
 static void ReleaseStore(Store* owner) {
-  if (--owner->cores != 0) return;
-  StopWatchdog(&owner->timer);
+  if (atomic_fetch_sub(&owner->references, 1) != 1) return;
+  StopWorker(&owner->timer.worker);
   for (ExternToken* token = owner->externrefs; token; token = token->next)
     wasmtime_externref_unroot(&token->root);
   if (owner->store) wasmtime_store_delete(owner->store);
@@ -406,6 +434,7 @@ static void ReleaseStore(Store* owner) {
 
 static void CloseCore(Core* guest) {
   if (!guest->owner) return;
+  if (atomic_load(&guest->owner->busy)) CancelCoreJob(guest);
   ReleaseStore(guest->owner);
   guest->owner = NULL;
   live_cores--;
@@ -436,18 +465,22 @@ static Core* GetCore(emacs_env* env, emacs_value handle) {
   return env->get_user_ptr(env, handle);
 }
 
-static char* CopyUtf8(emacs_env* env, emacs_value text, ptrdiff_t* size) {
-  if (!env->copy_string_contents(env, text, NULL, size)) return NULL;
-  char* result = malloc((size_t)*size);
+static char* CopyUtf8Sized(emacs_env* env, emacs_value text, ptrdiff_t size) {
+  char* result = malloc((size_t)size);
   if (!result) {
     Fail(env, "Unable to allocate a string buffer");
     return NULL;
   }
-  if (!env->copy_string_contents(env, text, result, size)) {
+  if (!env->copy_string_contents(env, text, result, &size)) {
     free(result);
     return NULL;
   }
   return result;
+}
+
+static char* CopyUtf8(emacs_env* env, emacs_value text, ptrdiff_t* size) {
+  if (!env->copy_string_contents(env, text, NULL, size)) return NULL;
+  return CopyUtf8Sized(env, text, *size);
 }
 
 static FILE* OpenModule(const char* path) {
@@ -516,7 +549,9 @@ static Store* NewStore(Failure* problem) {
     SetFailure(problem, "Unable to allocate a Wasmtime store");
     return NULL;
   }
-  owner->cores = 1;
+  atomic_init(&owner->references, 1);
+  atomic_init(&owner->busy, false);
+  atomic_init(&owner->cancelled, false);
   return owner;
 }
 
@@ -611,6 +646,10 @@ static Core* ResolveMemoryImport(emacs_env* env, emacs_value bindings,
   const wasm_name_t* module = wasm_importtype_module(import);
   const wasm_name_t* name = wasm_importtype_name(import);
   Core* provider = FindProvider(env, bindings, module);
+  if (provider && provider->owner && StoreUnavailable(provider->owner)) {
+    SetFailure(problem, "The provider store is busy or was interrupted");
+    return NULL;
+  }
   if (!provider || !provider->owner ||
       !GetExport(provider, name->size ? name->data : "", name->size,
                  WASMTIME_EXTERN_MEMORY, memory)) {
@@ -623,7 +662,8 @@ static Core* ResolveMemoryImport(emacs_env* env, emacs_value bindings,
 
 static bool InitializeStore(Store* owner, int64_t pages, Failure* problem) {
   owner->store = wasmtime_store_new(engine, NULL, NULL);
-  if (!owner->store || !StartWatchdog(&owner->timer)) {
+  if (!owner->store ||
+      !StartWorker(&owner->timer.worker, WatchDeadline, &owner->timer)) {
     SetFailure(problem, "Unable to create Wasmtime store or watchdog");
     return false;
   }
@@ -670,7 +710,7 @@ static bool Instantiate(emacs_env* env, Core* guest, const uint8_t* bytes,
   }
   Store* owner = provider ? provider->owner : NewStore(problem);
   if (!owner) goto cleanup;
-  if (provider) owner->cores++;
+  if (provider) atomic_fetch_add(&owner->references, 1);
   guest->owner = owner;
   live_cores++;
   if (!provider && !InitializeStore(owner, pages, problem)) goto cleanup;
@@ -1190,6 +1230,29 @@ static bool DecodeBuffer(uint8_t* bytes, size_t length, size_t* size) {
   return true;
 }
 
+static uint8_t* PrepareBuffer(emacs_env* env, Core* guest, emacs_value text,
+                              BufferAbi* abi, size_t limit, size_t* size,
+                              const char* invalid) {
+  if (!ResolveBufferAbi(guest, abi)) {
+    Fail(env,
+         "Byte arguments require exported 32-bit memory and og_alloc/og_free");
+    return NULL;
+  }
+  if (limit > guest->owner->memory_limit) limit = guest->owner->memory_limit;
+  ptrdiff_t length;
+  if (!env->copy_string_contents(env, text, NULL, &length)) return NULL;
+  // Each Latin-1 code point uses at most two UTF-8 bytes.
+  if ((size_t)length <= 2 * limit + 1) {
+    uint8_t* bytes = (uint8_t*)CopyUtf8Sized(env, text, length);
+    if (!bytes) return NULL;
+    if (DecodeBuffer(bytes, (size_t)length - 1, size) && *size <= limit)
+      return bytes;
+    free(bytes);
+  }
+  Fail(env, invalid);
+  return NULL;
+}
+
 static bool RunWithBuffer(Core* guest, const wasmtime_func_t* function,
                           BufferAbi* abi, wasmtime_val_t* args, size_t nargs,
                           wasmtime_val_t* results, size_t nresults,
@@ -1210,7 +1273,7 @@ static bool RunWithBuffer(Core* guest, const wasmtime_func_t* function,
     SetFailure(problem, "Guest allocation is out of memory bounds");
   }
 
-  if (!problem->timeout) {
+  if (!problem->timeout && !atomic_load(&guest->owner->cancelled)) {
     Failure cleanup = {0};
     if (!Run(guest, &abi->release, args, 2, NULL, 0, &cleanup)) {
       if (ok || cleanup.timeout)
@@ -1450,6 +1513,22 @@ static void UnrootValues(wasmtime_val_t* values, size_t count) {
   }
 }
 
+static bool ResolveCall(emacs_env* env, Core* guest, emacs_value export,
+                        wasmtime_func_t* function) {
+  ptrdiff_t name_size;
+  char* name = CopyUtf8(env, export, &name_size);
+  if (!name) return false;
+  bool found = GetFunction(guest, name, (size_t)name_size - 1, function);
+  free(name);
+  if (!found)
+    Fail(env, "No exported function with that name");
+  else if (IsInitializer(guest, function))
+    Fail(env, "The reactor initializer is reserved for loading");
+  else
+    return true;
+  return false;
+}
+
 static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
                             void* data) {
   (void)data;
@@ -1458,16 +1537,11 @@ static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   Core* guest = GetCore(env, args[0]);
   if (!guest) return NULL;
   if (!guest->owner) return Fail(env, "The core is unloaded");
+  if (StoreUnavailable(guest->owner))
+    return Fail(env, "The store is busy or was interrupted");
 
-  ptrdiff_t name_size;
-  char* name = CopyUtf8(env, args[1], &name_size);
-  if (!name) return NULL;
   wasmtime_func_t function;
-  bool found = GetFunction(guest, name, (size_t)name_size - 1, &function);
-  free(name);
-  if (!found) return Fail(env, "No exported function with that name");
-  if (IsInitializer(guest, &function))
-    return Fail(env, "The reactor initializer is reserved for loading");
+  if (!ResolveCall(env, guest, args[1], &function)) return NULL;
 
   bool byte_call = env->is_not_nil(env, args[3]);
   size_t leading = byte_call ? 2 : 0;
@@ -1503,18 +1577,9 @@ static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   size_t size = 0;
   BufferAbi abi;
   if (ok && byte_call) {
-    if (!ResolveBufferAbi(guest, &abi)) {
-      Fail(
-          env,
-          "Byte arguments require exported 32-bit memory and og_alloc/og_free");
-      ok = false;
-    } else {
-      ptrdiff_t length;
-      bytes = (uint8_t*)CopyUtf8(env, args[3], &length);
-      ok = bytes && DecodeBuffer(bytes, (size_t)length - 1, &size) &&
-           size <= guest->owner->memory_limit;
-      if (!ok && !Pending(env)) Fail(env, "Invalid or oversized byte buffer");
-    }
+    bytes = PrepareBuffer(env, guest, args[3], &abi, guest->owner->memory_limit,
+                          &size, "Invalid or oversized byte buffer");
+    ok = bytes != NULL;
   }
 
   Failure problem = {0};
@@ -1538,6 +1603,329 @@ static emacs_value CallCore(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
     return SignalFailure(env, &problem);
   }
   return lisp_result;
+}
+
+enum { JOB_LIMIT = 16, JOB_ARGS = 16, JOB_BYTES = 1024 * 1024 };
+
+typedef enum {
+  JOB_QUEUED,
+  JOB_RUNNING,
+  JOB_OK,
+  JOB_FAILED,
+  JOB_CANCELLED,
+} JobState;
+
+// Emacs owns handles and slots. The worker accesses mutable job state under
+// the executor mutex, except for its private call inputs and outputs.
+struct Job {
+  Core guest;
+  Core* origin;
+  wasmtime_func_t function;
+  BufferAbi abi;
+  wasmtime_val_t args[JOB_ARGS + 2];
+  wasmtime_val_t result;
+  uint8_t* bytes;
+  size_t size;
+  size_t nargs;
+  size_t nresults;
+  struct timespec deadline;
+  Failure problem;
+  JobState state;
+  bool abandoned;
+};
+
+static Worker executor;
+static Job* slots[JOB_LIMIT];
+static Job* queue[JOB_LIMIT];
+static size_t queue_size;
+
+static bool JobPending(const Job* job) {
+  return job->state == JOB_QUEUED || job->state == JOB_RUNNING;
+}
+
+static void DetachJob(Job* job) {
+  for (size_t i = 0; i < JOB_LIMIT; i++) {
+    if (slots[i] == job) {
+      slots[i] = NULL;
+      return;
+    }
+  }
+}
+
+static bool RequestCancel(Job* job) {
+  if (!JobPending(job) || atomic_exchange(&job->guest.owner->cancelled, true))
+    return false;
+  if (job->state == JOB_RUNNING) {
+    Watchdog* timer = &job->guest.owner->timer;
+    LockWorker(&timer->worker);
+    if (timer->armed) {
+      timer->wake_at = MakeDeadline(0);
+      WakeWorker(&timer->worker);
+    }
+    UnlockWorker(&timer->worker);
+  }
+  return true;
+}
+
+static void CancelCoreJob(Core* guest) {
+  LockWorker(&executor);
+  Job* job = guest->owner->job;
+  if (job && job->origin == guest) {
+    RequestCancel(job);
+    job->origin = NULL;
+  }
+  UnlockWorker(&executor);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI ExecuteJobs(void* data) {
+#else
+static void* ExecuteJobs(void* data) {
+#endif
+  (void)data;
+  LockWorker(&executor);
+  for (;;) {
+    if (queue_size == 0) {
+      if (executor.stopping) break;
+      WaitWorker(&executor);
+      continue;
+    }
+    Job* job = queue[0];
+    queue_size--;
+    memmove(queue, queue + 1, queue_size * sizeof(*queue));
+    Store* owner = job->guest.owner;
+    bool started = false;
+    bool ok = false;
+    if (!atomic_load(&owner->cancelled)) {
+      job->state = JOB_RUNNING;
+      UnlockWorker(&executor);
+      started = BeginExecution(owner, job->deadline, &job->problem);
+      if (started) {
+        wasmtime_val_t* result = job->nresults ? &job->result : NULL;
+        ok = job->bytes
+                 ? RunWithBuffer(&job->guest, &job->function, &job->abi,
+                                 job->args, job->nargs, result, job->nresults,
+                                 job->bytes, job->size, &job->problem)
+                 : Run(&job->guest, &job->function, job->args, job->nargs,
+                       result, job->nresults, &job->problem);
+        ok = EndExecution(owner, ok, &job->problem);
+      }
+      LockWorker(&executor);
+    }
+
+    bool cancelled = atomic_exchange(&owner->cancelled, false);
+    owner->poisoned = started && (cancelled || job->problem.timeout);
+    owner->job = NULL;
+    atomic_store(&owner->busy, false);
+    ReleaseStore(owner);
+    job->guest.owner = NULL;
+    free(job->bytes);
+    job->bytes = NULL;
+    job->state = cancelled ? JOB_CANCELLED : ok ? JOB_OK : JOB_FAILED;
+    if (job->abandoned) {
+      DetachJob(job);
+      free(job);
+    }
+  }
+  UnlockWorker(&executor);
+  return 0;
+}
+
+static void FinalizeJob(void* pointer) {
+  Job* job = pointer;
+  if (executor.started) LockWorker(&executor);
+  if (JobPending(job)) {
+    job->abandoned = true;
+    RequestCancel(job);
+  } else {
+    DetachJob(job);
+    free(job);
+  }
+  if (executor.started) UnlockWorker(&executor);
+}
+
+static Job* GetJob(emacs_env* env, emacs_value handle) {
+  if (!env->eq(env, env->type_of(env, handle), env->intern(env, "user-ptr")) ||
+      env->get_user_finalizer(env, handle) != FinalizeJob) {
+    Fail(env, "Expected a wasm-runtime job handle");
+    return NULL;
+  }
+  return env->get_user_ptr(env, handle);
+}
+
+static bool NumericKind(wasmtime_valkind_t kind) {
+  return kind == WASMTIME_I32 || kind == WASMTIME_I64 || kind == WASMTIME_F32 ||
+         kind == WASMTIME_F64;
+}
+
+static bool PrepareJob(emacs_env* env, Job* job, ptrdiff_t nargs,
+                       emacs_value* args) {
+  if (!ResolveCall(env, &job->guest, args[1], &job->function)) return false;
+  const bool buffered = env->is_not_nil(env, args[3]);
+  const size_t leading = buffered ? 2 : 0;
+  job->nargs = (size_t)(nargs - 4) + leading;
+  wasm_functype_t* type =
+      wasmtime_func_type(job->guest.owner->context, &job->function);
+  const wasm_valtype_vec_t* params = wasm_functype_params(type);
+  const wasm_valtype_vec_t* results = wasm_functype_results(type);
+  job->nresults = results->size;
+  bool ok = params->size == job->nargs && results->size <= 1;
+  for (size_t i = 0; ok && i < params->size; i++) {
+    wasmtime_valkind_t kind = ValueKind(params->data[i]);
+    ok = i < leading ? kind == WASMTIME_I32 : NumericKind(kind);
+  }
+  if (ok && results->size == 1) ok = NumericKind(ValueKind(results->data[0]));
+  if (ok) {
+    ok = ConvertArguments(env, &job->guest, params, leading, job->args,
+                          args + 4);
+  } else {
+    Fail(env, "Jobs require numeric arguments and at most one numeric result");
+  }
+  wasm_functype_delete(type);
+  if (!ok || !buffered) return ok;
+
+  job->bytes =
+      PrepareBuffer(env, &job->guest, args[3], &job->abi, JOB_BYTES, &job->size,
+                    "Invalid or oversized job byte buffer");
+  return job->bytes != NULL;
+}
+
+// The executor mutex protects reservation and publication to the worker.
+static void EnqueueJob(Job* job, size_t slot) {
+  Store* owner = job->guest.owner;
+  atomic_fetch_add(&owner->references, 1);
+  owner->job = job;
+  atomic_store(&owner->busy, true);
+  slots[slot] = job;
+  queue[queue_size++] = job;
+  WakeWorker(&executor);
+}
+
+static emacs_value SubmitJob(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
+                             void* data) {
+  (void)data;
+  if (nargs - 4 > JOB_ARGS) return Fail(env, "Too many numeric job arguments");
+  struct timespec deadline;
+  if (!TimeoutValue(env, args[2], &deadline)) return NULL;
+  Core* guest = GetCore(env, args[0]);
+  if (!guest) return NULL;
+  Store* owner = guest->owner;
+  if (!owner || StoreUnavailable(owner))
+    return Fail(env,
+                "The core is unloaded or its store is busy or was interrupted");
+
+  if (!executor.started && !StartWorker(&executor, ExecuteJobs, NULL))
+    return Fail(env, "Unable to start the WebAssembly worker");
+  LockWorker(&executor);
+  size_t slot = 0;
+  while (slot < JOB_LIMIT && slots[slot]) slot++;
+  UnlockWorker(&executor);
+  if (slot == JOB_LIMIT) return Fail(env, "The WebAssembly job queue is full");
+
+  Job* job = calloc(1, sizeof(*job));
+  if (!job) return Fail(env, "Unable to allocate a WebAssembly job");
+  job->guest = *guest;
+  job->origin = guest;
+  job->deadline = deadline;
+  if (!PrepareJob(env, job, nargs, args)) {
+    free(job->bytes);
+    free(job);
+    return NULL;
+  }
+
+  emacs_value handle = env->make_user_ptr(env, FinalizeJob, job);
+  if (Pending(env)) {
+    free(job->bytes);
+    free(job);
+    return NULL;
+  }
+  LockWorker(&executor);
+  EnqueueJob(job, slot);
+  UnlockWorker(&executor);
+  return handle;
+}
+
+static emacs_value PollJob(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
+                           void* data) {
+  (void)nargs;
+  (void)data;
+  Job* job = GetJob(env, args[0]);
+  if (!job) return NULL;
+  if (executor.started) LockWorker(&executor);
+  bool pending = JobPending(job);
+  if (!pending) DetachJob(job);
+  if (executor.started) UnlockWorker(&executor);
+  if (pending) return env->intern(env, "nil");
+  const char* status;
+  emacs_value value;
+  switch (job->state) {
+    case JOB_OK:
+      status = "ok";
+      value = job->nresults ? ConvertResult(env, NULL, &job->result)
+                            : env->intern(env, "nil");
+      break;
+    case JOB_FAILED:
+      status = job->problem.timeout ? "timeout" : "error";
+      value =
+          env->make_string(env, job->problem.text, strlen(job->problem.text));
+      break;
+    default: {
+      emacs_value result = env->intern(env, "cancelled");
+      return env->funcall(env, env->intern(env, "list"), 1, &result);
+    }
+  }
+  if (Pending(env)) return NULL;
+  emacs_value result[] = {env->intern(env, status), value};
+  return env->funcall(env, env->intern(env, "list"), 2, result);
+}
+
+static emacs_value CancelJob(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
+                             void* data) {
+  (void)nargs;
+  (void)data;
+  Job* job = GetJob(env, args[0]);
+  if (!job) return NULL;
+  if (!executor.started) return env->intern(env, "nil");
+  LockWorker(&executor);
+  bool accepted = RequestCancel(job);
+  UnlockWorker(&executor);
+  return env->intern(env, accepted ? "t" : "nil");
+}
+
+static emacs_value JobRunning(emacs_env* env, ptrdiff_t nargs,
+                              emacs_value* args, void* data) {
+  (void)nargs;
+  (void)data;
+  Job* job = GetJob(env, args[0]);
+  if (!job) return NULL;
+  if (!executor.started) return env->intern(env, "nil");
+  bool running = false;
+  LockWorker(&executor);
+  if (job->state == JOB_RUNNING) {
+    Watchdog* timer = &job->guest.owner->timer;
+    LockWorker(&timer->worker);
+    running = timer->armed;
+    UnlockWorker(&timer->worker);
+  }
+  UnlockWorker(&executor);
+  return env->intern(env, running ? "t" : "nil");
+}
+
+static emacs_value ShutdownJobs(emacs_env* env, ptrdiff_t nargs,
+                                emacs_value* args, void* data) {
+  (void)nargs;
+  (void)args;
+  (void)data;
+  if (executor.started) {
+    LockWorker(&executor);
+    for (size_t i = 0; i < JOB_LIMIT; i++) {
+      if (slots[i]) RequestCancel(slots[i]);
+    }
+    UnlockWorker(&executor);
+    StopWorker(&executor);
+    memset(slots, 0, sizeof(slots));
+  }
+  return env->intern(env, "nil");
 }
 
 static emacs_value UnloadCore(emacs_env* env, ptrdiff_t nargs,
@@ -1585,7 +1973,7 @@ static emacs_value ModuleAbi(emacs_env* env, ptrdiff_t nargs, emacs_value* args,
   (void)nargs;
   (void)args;
   (void)data;
-  return env->make_integer(env, 1);
+  return env->make_integer(env, 2);
 }
 
 static void Bind(emacs_env* env, const char* name, ptrdiff_t min, ptrdiff_t max,
@@ -1604,6 +1992,11 @@ WASM_MODULE_EXPORT int emacs_module_init(struct emacs_runtime* runtime) {
   Bind(env, "wasm--native-load", 4, 4, LoadCore);
   Bind(env, "wasm--native-load-reactor", 3, 3, LoadReactor);
   Bind(env, "wasm--native-call", 4, emacs_variadic_function, CallCore);
+  Bind(env, "wasm--native-submit", 4, emacs_variadic_function, SubmitJob);
+  Bind(env, "wasm--native-poll", 1, 1, PollJob);
+  Bind(env, "wasm--native-cancel", 1, 1, CancelJob);
+  Bind(env, "wasm--native-job-running-p", 1, 1, JobRunning);
+  Bind(env, "wasm--native-shutdown", 0, 0, ShutdownJobs);
   Bind(env, "wasm--native-unload", 1, 1, UnloadCore);
   Bind(env, "wasm--native-live-cores", 0, 0, CountCores);
   Bind(env, "wasm--native-clear-cache", 0, 0, ClearCache);

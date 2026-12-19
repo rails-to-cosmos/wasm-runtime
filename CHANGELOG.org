@@ -2,6 +2,15 @@
 
 * Unreleased
 
+* 0.9.0.0.20261219.0
+
+** Added
+
+- Submit numeric calls with optional byte input to a bounded native
+  worker through =wasm-submit=. Observe results with =wasm-poll=,
+  request cancellation with =wasm-cancel=, and stop the worker with
+  =wasm-shutdown=.
+
 * 0.8.0.0.20261219.0
 
 ** Changed

@@ -86,4 +86,21 @@ A cached Go load through the first scalar result took a median
 0.685 ms. The largest increase on the eight existing synchronous
 workloads was 1.19%.
 
-Milestones 7–11 are proposed in the [[file:proposals/go-wasm.org::*Proposed followups][Go WebAssembly proposal]].
+* DONE 7. Submit and cancel asynchronous jobs
+
+- [X] Submit bounded numeric and byte-buffer calls to one native worker.
+- [X] Observe completion, request cancellation and shut down from Emacs.
+- [X] Verify saturation, abandoned jobs and races with unload and cancellation.
+- [X] Measure submission, running cancellation and input delay.
+- [X] Recheck the synchronous performance budget and review the candidate.
+
+macOS arm64 and Linux arm64 passed 79 ERT cases, native cancellation
+and epoch checks, staged installation and the Go fixture. On macOS,
+five downstream CSV tests and 24 independent stress cases passed.
+The permanent suite detected all 18 targeted mutations. Windows
+x86-64 passed a MinGW syntax check. Runtime testing remains open.
+
+The [[file:perf/jobs.org][job and input measurements]] met both latency targets. Synchronous
+workloads stayed within the 5% budget.
+
+Milestones 8–11 are proposed in the [[file:proposals/go-wasm.org::*Proposed followups][Go WebAssembly proposal]].

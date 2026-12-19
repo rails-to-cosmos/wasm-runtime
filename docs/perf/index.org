@@ -1,5 +1,6 @@
 #+title: Performance reports
 
+- [[file:jobs.org][Background jobs and Emacs input latency]]
 - [[file:cache.org][Shared compilation cache and deadlines]]
 - [[file:reactor.org][Restricted Go WebAssembly reactor]]
 - [[file:replay.org][Batch transfers and result pages]]
